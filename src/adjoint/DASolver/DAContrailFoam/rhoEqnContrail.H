@@ -1,7 +1,6 @@
 // Explicit continuity update for DAContrailFoam
-// Ported from CASSANDRA contrailFoam/rhoEqn.H with the PBE mass-coupling
-// source dropped: massCouplingActive is false for the reduced gas-phase scope,
-// so the right hand side is only the generic fvOptions source.
+// Ported from CASSANDRA contrailFoam/rhoEqn.H (Prompt 17: time-lagged PBE
+// mass-coupling source, flag-gated; off-path identical to the P16 form)
 
 {
     fvScalarMatrix rhoEqn
@@ -11,6 +10,11 @@
      ==
         fvOptions(rho)
     );
+
+    if (massCouplingActive_)
+    {
+        rhoEqn -= vaporSink;
+    }
 
     rhoEqn.solve();
 

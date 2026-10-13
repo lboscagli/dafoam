@@ -1378,6 +1378,7 @@ void DASolver::updateOFFields(const scalar* states)
     daFieldPtr_->state2OFField(states);
 
     this->updateStateBoundaryConditions();
+    globalADTape4dRdWTInitialized = 0;
 }
 
 void DASolver::updateOFMesh(const scalar* volCoords)
@@ -2939,6 +2940,8 @@ void DASolver::calcResiduals(label isPC)
     options.set("isPC", isPC);
     daResidualPtr_->calcResiduals(options);
     daModelPtr_->calcResiduals(options);
+
+    globalADTape4dRdWTInitialized = 0;
 }
 
 void DASolver::updateStateBoundaryConditions()
@@ -2964,6 +2967,8 @@ void DASolver::updateStateBoundaryConditions()
 
     // we also need to update DAGlobaVar::inputUnsteadyField if unsteadyField is used in inputInfo
     this->updateInputFieldUnsteady();
+
+    globalADTape4dRdWTInitialized = 0;
 }
 
 void DASolver::calcPCMatWithFvMatrix(Mat PCMat, const label turbOnly)

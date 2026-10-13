@@ -54,6 +54,10 @@ protected:
     volScalarField& H2O_;
     volScalarField H2ORes_;
 
+    // Aerosol moment states (6 per mode) and their residual fields
+    wordList momentNames_;
+    PtrList<volScalarField> momentRes_;
+
     // Actual OpenFOAM multicomponent thermodynamic model and composition.
     psiReactionThermo& thermo_;
     basicSpecieMixture& composition_;

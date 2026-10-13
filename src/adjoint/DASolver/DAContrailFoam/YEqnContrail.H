@@ -1,5 +1,6 @@
 // Species transport for DAContrailFoam
-// Ported from CASSANDRA contrailFoam/YEqn_aero.H (gas-phase, PBE coupling off).
+// Ported from CASSANDRA contrailFoam/YEqn_aero.H (Prompt 17: time-lagged PBE
+// H2O sink, flag-gated; off-path identical to the P16 form).
 // The solver dictionary name must be "Yi": the species fields are named Y[i],
 // which fvSolution does not contain.
 
@@ -24,6 +25,11 @@
             fvOptions(rho, Y[speciesI])
         );
 
+        if (speciesI == iH2O && massCouplingActive_)
+        {
+            YEqn -= vaporSink;
+        }
+
         YEqn.relax();
 
         fvOptions.constrain(YEqn);
@@ -42,7 +48,9 @@
     }
 
     // Reconstruct inert species (N2) to ensure sum-to-one
+    // (no correctBoundaryConditions() here: standalone CASSANDRA YEqn_aero.H
+    // does not re-evaluate the inert patch conditions after the 1-Yt
+    // assignment; Prompt 11 parity audit 2026-10-12)
     Y[inertIndex] = scalar(1) - Yt;
     Y[inertIndex].clamp_min(0);
-    Y[inertIndex].correctBoundaryConditions();
 }

@@ -1,216 +1,231 @@
-# Session Handover — 2026-10-02 (Phase D4: ADR divergence root-caused and fixed; G1/G2/G3 PASS)
+# Session Handover — 2026-10-06 (end of day): restart here tomorrow
 
-> Read **`DAContrailFoam_runbook.md` → "Phase D4"** for the full evidence and
-> the restart commands; this file is the short-form state. The gate
-> definitions are in **`DAContrailFoam_phaseD4_adr_audit.md` §9** (line ~179):
-> G1 line 181, G2 line 185 (≤1e-10 residual parity), G3 line 189, G4 line 195,
-> **G5 line 199 (the acceptance gate)**, G6 record. **No "ADR support" claim
-> may be made until G5 passes.**
+> **SESSION STATE MOVED (2026-10-12, re-issued at close).** Do not restart from
+> this file's §0 block below: it describes a state that has since been superseded
+> (route-B Krylov solves the reverse sweep; checkpoint/resume PASSED bitwise; the
+> G5 chunked campaign is PAUSED at 5/10 chunks = 50/100 steps (user decision
+> 2026-10-12; R6 deferred); **Part IV Prompt 16 (moment transport) is implemented
+> and T1–T4 all PASS; P17 is gated on user approval**). **Restart from
+> `RestartOpenCOde_MiMo_session_13Oct2026.md` §0** and
+> `dacontrailfoam_agent_prompt_sequence_13Oct2026.md`. Everything below this banner
+> is the 2026-10-06 historical record, kept for evidence only.
 
-## 1. THE BLOCKER WAS FOUND AND REMOVED (root cause #6)
+> **This file supersedes the 2026-10-05 and 2026-10-02 handovers** (full
+> evidence for those days lives in `DAContrailFoam_runbook.md` → Phase D4).
+> Gate definitions: `DAContrailFoam_phaseD4_adr_audit.md` §9 (G1 line 181,
+> G2 185, G3 189, G4 195, **G5 199 = acceptance**, G6 record).
+> **No "ADR support" claim anywhere until G5 passes.**
 
-The ADR build linked fine but **every ADR primal diverged**, while the ADF
-primal ran. The environment, the physics/assembly and the preconditioners
-were all ruled out first (identity preconditioner also diverged → not DILU;
-`initRes` matched at 16 digits → assembly is correct; ADR-only process with
-the union env still failed → not env interposition).
+---
 
-Real cause: OpenFOAM's generic `gSumProd` (`Field/FieldFunctions.C:488`)
-implements `sumProd` with `operator&&` — correct "dotdot" for vectors, but a
-**logical-AND count** for scalars. `double`/`float` mask this because
-`scalarField.{H,C}` provides `*`-based specializations for them; the codi
-`scalar` (`codi::ActiveType`) had **none**, so every BiCG/BiCGStab/CG
-`alpha`/`omega` became garbage → divergence of all BiCGStab solvers (the
-`smoothSolver`/`GAMG` paths only use unary norms and are immune, which is
-what hid it for so long).
+## 0. PASTE THIS AT THE START OF TOMORROW'S SESSION
 
-**Fix (option B — source patch, approved):** add `sumProd` specializations
-for the codi scalar in `scalarField.H` (declaration) + `scalarField.C`
-(definition). The declaration is mandatory: `Field.H` includes
-`FieldFunctions.C`, so consumers inline the generic and, pre-fix, there was
-no symbol left for LD_PRELOAD to interpose.
+```
+[STOP — 2026-10-12: this 2026-10-06 block is historical. Paste §0 of
+RestartOpenCOde_MiMo_session_13Oct2026.md instead; it carries the current
+checkpoint/chunk state, the P16/T1-T4 results, and the binding gate rules.]
 
-**Both AD libs rebuilt and verified**, so ADR *and* ADF now carry the fix:
+Resume Phase D4 of DAContrailFoam from work/src/dafoam/DAContrailFoam_session_handover.md
+(2026-10-06 end of day). Read that file first, then the runbook section
+"Session 2026-10-06 (later)" in DAContrailFoam_runbook.md.
 
-| lib | size | NEEDED | symbol check |
-|---|---|---|---|
-| `libOpenFOAMADR.so` | 24 933 632 B | `libPstreamADR.so` | 1 defined `sumProd<codi::ActiveType>`, 0 undefined |
-| `libOpenFOAMADF.so` | 19 944 920 B | `libPstreamADF.so` | same |
+Where we are: G1/G2/G3 PASS (G2 re-run bitwise after the D-a rebuild), G4/G4b
+done, G5 FD side PASS. D-a/D-b/D-c were pre-registered and resolved; D-a was
+implemented (T snapshot/restore = verified correct; fvm PC = proven harmful,
+still to be reverted). The ADR adjoint sweep is blocked because the matrix-free
+shell operator A = dRdW^T fails GMRES under every preconditioner, and we
+localized the fault to the U (momentum) block of the tape.
 
-Pre-fix backups: `/workspace/logs/backups/libOpenFOAM{ADR,ADF}.so.pre-sumProd-fix-*`.
-Patched files (backups `*.orig-d4`): `scalarField.{H,C}`,
-`src/OpenFOAM/Make/options` (`-lPstream` → `-lPstream$(WM_AD_MODE)` — the
-image ships only the suffixed `libPstream{ADR,ADF}.so`), plus the earlier
-`codedFixedValue`/`codedMixed` and functionObject `$(WM_AD_MODE)` patches.
-Build logs: `logs/libOpenFOAM-ADR-relink.log`, `logs/libOpenFOAM-ADF-rebuild.log`,
-`logs/libOpenFOAM-ADR-rebuild.log` (first attempt, failed at `-lPstream`).
+Two open items, in this order:
+(a) tape-invalidation landmine: any calcResiduals()/getResiduals() between
+    shell matvecs makes the shell return exact zeros because
+    globalADTape4dRdWTInitialized stays 1 while the tape is dead. Fix = reset
+    that flag in DASolver::calcResiduals, ::updateStateBoundaryConditions and
+    ::updateOFFields so the next matvec re-records.
+(b) audit DADynamicKEqn's tape path (correctNut() runs inside the tape; Ck/Ce
+    have ReLU clips, KK.clamp_min, pow(KK,1.5), and a /+VSMALL division) for
+    the wrong ∂kRes/∂U column.
 
-**Build gotchas learned (both bite again):**
-- `wmake` usage is `wmake [OPTION] [dir]` → **`wmake -j2 libso`**, not
-  `wmake libso -j2`.
-- Touching any `Make/options` regenerates the makefiles → **full 601-object
-  libOpenFOAM recompile (~18 min at -j2)**, not a relink. Objects live under
-  `OpenFOAM-AD/build/<WM_OPTIONS>/src/...`, **not** `platforms/`.
-- `Make/files` has no AD suffix → wmake emits `libOpenFOAM.so`, which must be
-  **renamed** to `libOpenFOAM{ADR,ADF}.so` (no SONAME; consumers' DT_NEEDED
-  are the suffixed names).
+Rules: no bare `python` (use ./scripts/d4_adr_env.sh), quote globs in the
+container zsh, `find /tmp/stage3/<case>/dynamicCode -name "*SHA1Digest*" -delete`
+before every AD run, rebuild with work/scripts/d4_rebuild_dasolver.sh and
+RE-RUN G2 bitwise parity after every rebuild. Do not retry ILU/LU on the PC
+matrices (OOM, exit 137). Nothing is committed.
+```
 
-## 2. GATES
+---
 
-| gate | result |
-|---|---|
-| **G1** ADR init + coded-BC compile + 100-step ADR primal | **PASS** — `primalFail=0`, elapsed 216.4 s, 0 singularity/NaN, fresh `dynamicCode` (9 coded BCs + `turbulenceScales_dynamicKEqn` + `fieldAverage1`), pristine DILU case. Log `logs/g1_gate_official.log` |
-| **G2** residual parity original-env vs ADR-env | **PASS, bitwise identical** — 950 516 residuals, `norm2=5205369.2529319227`, `absmax=1400533.6289946034`, `max_abs_diff=0`, `elements differing: 0/950516`. Logs `logs/g2_residual_{orig,adr}.log` + `logs/g2_compare.log`, dumps `g2_residuals_{orig,adr}.npy` |
-| **G3** checkpoint/replay integrity | **PASS** — 101 checkpoints (`0`…`0.00125`), `getdFScaling` nonzero exactly at indices 50..99 all `0.02=1/50` and 0 elsewhere, `primalFinalTimeIndex_` valid (Prompt-2 fatal did not fire), replayed states vary, final-state round trip **abs 5.46e-12 / rel 3.35e-16**. Log `logs/g3_replay.log`, `logs/g3_primal_final.npy` |
+## 1. Where things stand
 
-G2 methodology note: use `getResiduals(double*)` (`DASolver.C:1238`) — it
-returns full-precision doubles. `calcPrimalResidualStatistics("print")` prints
-only 6 significant digits and **cannot** be used for a ≤1e-10 gate.
+| gate | status | evidence |
+|---|---|---|
+| **G1** ADR compile + init + 100-step primal | **PASS** | `logs/g1_gate_official.log` |
+| **G2** residual parity orig vs ADR | **PASS (re-run after the D-a rebuild)** — `max_abs_diff=0`, `0/950516`, `norm2=5205369.2529319227`, `absmax=1400533.6289946034` | `logs/g2_compare.log`, `d4_g2_residual_parity.py` + `d4_g2_compare.py` |
+| **G3** checkpoint/replay integrity | **PASS** — round trip rel 3.35e-16 | `logs/g3_replay.log` |
+| **G4** derivative plumbing (α = jet velocity scale, patchVar) | **DONE** — zero C++ changes | runbook "G4 mechanism and case matrix" |
+| **G4b** non-smooth instrumentation | **DONE**, physics-neutral | `logs/g5_g4b.log` |
+| **G5** acceptance | **FD side PASS** (R1–R4, G7, step-size consistency). **AD side not evaluable** — no converged adjoint yet. | `logs/g5_analysis.log` (canonical table) |
+| **G6** record | blocked on G5 | — |
 
-G3 case changes (both required): `writeControl timeStep; writeInterval 1`
-(the write sits *inside* the time loop and `writeAdjStates` is gated by
-`runTime.writeTime()`, so the inherited `adjustableRunTime/0.00125` produced
-exactly one time dir — no checkpoint set existed) and `writePrecision 16`
-(the case ships 10; the ≤1e-12 round-trip bar is unreachable at 10 digits).
+**G5 FD numbers (unchanged):** `J0 = 208.015822339389359` (full mesh);
+`dJ/dα = 1.744280e-02 / 1.743923e-02 / 1.743741e-02` at
+`h = 0.005 / 0.01 / 0.02`. SNR = **FAIL (literal rule)** at every h
+(sigma_J 7.317205e-03 K, threshold 5.174046e-02 K, N_eff 2.9) — reported
+as FAIL, never dropped.
 
-## 3. FINDING THAT BLOCKS G4/G5 — `0/` is missing `phi`
+## 2. Decisions — RESOLVED and pre-registered (read the block in the runbook)
 
-`readStateVars` `MUST_READ`s every state, and the first three steps need
-time levels at/before t=0, which only exist in the hand-provided `0/` folder
-(the solver never writes time 0). Observed fatal:
-`cannot find file "/tmp/stage3/d4_g3/0/phi"`. DAFoam's own `mphys`
-`readZeroFields` path calls `readStateVars(0.0, deltaT)` before every primal
-(`mphys_dafoam.py:1487`), so **the unsteady adjoint cannot run on these
-cases until `0/` holds every state field (at least `phi`)**. There is no
-Python write API to fix it from the outside. G3 therefore replays the 98
-checkpoints whose `t-2·dt` is also a checkpoint (t ≥ 3·dt).
+Written in the runbook **before any valid AD number existed**; nothing may be
+relaxed after the fact.
 
-Fix: `cp /tmp/stage3/d4_g3/0.00125/phi <case>/0/`, re-run G3, and require
-`0/ missing state fields: []`.
+- **D-a = APPROVED, both C++ fixes**, zero-C++ convention waived *for these
+  two changes only*, G2 must stay bitwise after every rebuild (it did).
+  Fix 1 = T snapshot/restore — **verified correct** by an independent FD
+  arbiter. Fix 2 = `calcPCMatWithFvMatrix` — **proven harmful, still to be
+  reported/reverted.** Fix 3 = `DADynamicKEqn::getFvMatrixFields`.
+- **D-b = OPTION A (coarse 9,870-cell mesh)** for G5, resource-driven and
+  decided before any AD number exists. Full-mesh FD stays on file as the
+  reference; its AD sweep is deferred to a ≥32 GB machine.
+- **D-c = primary strict `≤1e-4`** vs the h=0.005 central difference,
+  **secondary clip-relaxed `≤1e-3`** always printed alongside and labelled
+  resource/noise-qualified; SNR reported as literal-rule FAIL. R1–R4, G7,
+  step-size consistency remain hard requirements.
 
-## 4. WHERE EVERYTHING LIVES
+## 3. What was established today (2026-10-06, later sessions)
 
-- Repo: `~/dafoam-source-docker/work/src/dafoam` (git root; branch
-  `feature/contrailfoam-primal-wrapper`; `origin = lboscagli/dafoam`,
-  `upstream = mdolab/dafoam`).
-- **Gate scripts are now committed under `d4_gate_scripts/`** (the originals
-  in the host `work/scripts/` are what the container sees as
-  `/workspace/scripts` — edit the host copies, then re-copy).
-- Runbook: `DAContrailFoam_runbook.md` (Phase D4 section has the full
-  evidence tables, root-cause #6 write-up, restart commands, gotchas).
-- Audit / gate definitions: `DAContrailFoam_phaseD4_adr_audit.md` (§6 line 93
-  = checkpoint mechanism, §7 = non-smooth inventory, §9 line 179 = gates).
-- Cases are **container-local** (`/tmp/stage3/{d4_g1,d4_g3,d3_base}`) and are
-  lost if the container is recreated; the runbook documents how to rebuild
-  `d4_g1`.
-- Logs: host `work/logs/` (= `/workspace/logs` in the container).
+**Approved order was: option 2 (AD-side PCs) first, then option 1 (chase the
+k/U discrepancy).**
 
-## 5. NEXT STEPS (in order)
+**Option 2 — DONE, ALL FAILED** (`logs/g5_pc_ad_side.log`, 150 its, reason −3):
+shell+diag(F) 0.9994 · row-scaled shell+colnorm 0.9530 ·
+row-scaled shell+pc_rdm 1.0134 · row-scaled shell+diag·dr 1.1018.
+Control: **`full_pc` + Jacobi converges to 2.20e-05** ⇒ the problem is
+structural, not scaling. Singular values: shell σmin 3.62e-01 (not singular).
 
-1. **Fix `0/`** on the G4/G5 case (see §3) — everything downstream depends on it.
-2. **G4** — short-window `meanTOutlet` derivative for an existing
-   differentiable input, plus instrument audit §7's non-smooth inventory for
-   activity in that window (known candidates: `Y.clamp_min` at
-   `YEqnContrail.H:39,46`, `max(KK,0)` at `DADynamicKEqn.C:32`).
-3. **G5 (acceptance)** — fixed-dt window `endTime 0.012`, objective
-   `meanTOutlet`, control = jet velocity scale α, central difference with
-   h ∈ {0.005, 0.01, 0.02}, `|dJ/dα|_AD − |dJ/dα|_FD| / |dJ/dα|_FD ≤ 1e-4`
-   under D3's R1–R4. **Only after this may "ADR support" be claimed.**
-4. **G6** — record G1–G5 evidence, flip the prompt-pack ADR/ADF bullets to
-   verified.
+**Option 1 — three findings** (all logs `work/logs/g5_*`):
 
-Known-but-unreachable gaps (none affect the current cases): AD-tree
-`codeStream.C:174`, `CodedFunction1.C:133`,
-`codedFixedValuePointPatchField.C:119` (→libOpenFOAM) and `CodedField.C:135`
-(→libmeshTools) still have unsuffixed lib references.
+1. **The shell is not additive:** `1.435e-05` vs `2.67e-16` for `full_pc`.
+   Deterministic, input-preserving, writes all outputs, `A(0)=0`, exactly
+   degree-1 homogeneous ⇒ a homogeneous-but-non-additive map, which breaks
+   Arnoldi.
+2. **Fault localized to the U output:** 6554–6804 of 29610 components,
+   cells 938–9869, 892 runs. `A(v1)_U` is **482×** `F(v1)_U`
+   (1.4456e+06 vs 2.9969e+03). k-only seeds alone carry that magnitude.
+3. **Independent Python central-difference arbiter works and convicts both
+   sides** (`tmp_fd_u.py`, `tmp_fd_kcheck.py`): arbiter round-trips U exactly
+   and the U–U diagonal agrees three ways (1.520 / 1.494 / 1.500).
+   **T rows match to 1e-10…1e-12** (validates the T fix).
+   But `∂kRes/∂U`: AD 1.25e-05 (comp0) / **−2.893** (comp2) vs arbiter
+   2.26e-07 / 3.00e-10, and the DAFoam FD matrix returns **the identical
+   −1.629143e-03 for all three components** (coloring contamination).
 
-# Session Handover — 2026-10-01 (Phase C closed, D1–D4 done, D3 Tier-1 executed and recorded)
+## 4. The two open items (tomorrow's work)
 
-## 1. ARCHITECTURAL STATE
+### (a) Tape-invalidation landmine — cheap, do first
 
-DAFoam v5.1.1 fork (branch `feature/contrailfoam-primal-wrapper`; code
-commits `f33eab6` (D2 guard + record) and `fef5cc5` (Prompt 2 fail-fast
-errors); D3/D4 documents committed in this changeset; git root = this
-directory) wraps the CASSANDRA gas-phase LES `contrailFoam` (dynamicKEqn,
-species O2/N2/CO2/H2O, 280k cells) as `DAContrailFoam` in original mode only
-(`COMPILE_DAFOAM_NOAD=1`; container `dafoam-dev`; env `source
-/workspace/src/cassandra/dafoam_env_doc/load_cassandra_dafoam_env.sh`).
-Phases A–C closed (primal validated at engineering level); Phase D: D1 design,
-D2 implementation + validation, Prompt 2 error hardening (verified by five
-failure-case runs), D3 sensitivity plan, D4 ADR audit, and **D3 Tier-1
-execution** all delivered (results + gates in runbook "Phase D3 Tier-1
-execution"); remaining: Tier-2 window [0.1, 0.3] (deferred by user decision
-2026-10-01) and ADR/ADF rebuild + FD validation on explicit request.
+Calling `getResiduals()` / `calcResiduals()` **between** shell matvecs makes
+the shell return **exactly `0.000000e+00`** where it returned nonzero a moment
+earlier (`tmp_fd_u.py`, `logs/g5_fd_u.log`). Only
+`DASolver::solveLinearEqn` (`DASolver.C:1226`) resets
+`globalADTape4dRdWTInitialized`; `calcJacTVecProduct` calls
+`globalADTape_.reset()` at `DASolver.C:1905` with nothing re-arming it.
 
-## 2. CURRENT CODE (ESSENTIAL SNAPSHOT ONLY)
+**Fix (3 one-line changes):** set `globalADTape4dRdWTInitialized = 0` in
+`DASolver::calcResiduals`, `DASolver::updateStateBoundaryConditions` and
+`DASolver::updateOFFields` — the next matvec then re-records
+(`dRdWTMatVecMultFunction` at `DASolver.C:1464` already does this when the flag
+is 0). This also removes the known false-KSP-convergence mode
+(1e-21 in 1 iteration, |sol|=3.41e7).
 
-Committed in this session (working tree clean afterwards; further commits only
-on explicit request):
-- `f33eab6` "Add mean objective bounds guard and phase D2 record" —
-  `src/adjoint/DASolver/DASolver.C` bounds guard in `calcAllFunctions` (grow
-  `functionTimeSteps_[idxI]` to `listIndex+1` zero-filled when
-  `listIndex >= size`; skip store when `listIndex < 0`), plus
-  `DAContrailFoam_runbook.md` (Phase D2 section: window/reset/finalization/
-  restart behavior, validation numbers), `dafoam_contrailfoam_copilot_prompt_pack.md`,
-  `DAContrailFoam_phaseD1_mean_objective_design.md`,
-  `DAContrailFoam_session_handover.md`.
-- `fef5cc5` "Fail fast on mean objective misuse" (Prompt 2) —
-  `DASolver.C` (`getTimeOpFuncVal`/`getdFScaling` fatals for
-  `primalFinalTimeIndex_ == 0` and unknown function name),
-  `DATimeOpAverage.C`/`DATimeOpFinal.C`/`DATimeOpMax.C` empty-window guards,
-  `DAFunctionPatchMean.C` `areaSum_ <= 0` fatal; runbook "Phase D2 hardening"
-  section with the five verification runs.
-- this changeset: `DAContrailFoam_phaseD3_sensitivity_plan.md`,
-  `DAContrailFoam_phaseD4_adr_audit.md`, runbook/prompt-pack/handover status.
-- Not in git: `work/scripts/stage3_primal_compare.py` (host, not a git repo) gained `--func` → injects `meanTOutlet` dict and prints `STAGE3: func meanTOutlet = ...`.
+### (b) `DADynamicKEqn` tape-path audit — suspects for the bad `∂kRes/∂U`
 
-D2 validation result (runbook "Phase D2" has full record): 0.012 s copied case, 266 steps, `evalFunctions` 208.0155615012 K vs fieldAverage `TMean` outlet areaAverage 208.0159243 K → difference −3.628e-4 K = −1.744e-6 rel, **entirely dt-weighting** (DATimeOpAverage unweighted, fieldAverage dt-weighted, same sample set t1..tN); guard-trigger run (60-slot list, 120 steps) survived with exact readback. Build log: `logs/dafoam-Allmake-20261001-062527.log`.
+`updateIntermediateVariables()` → `correctNut()` executes **inside** the tape
+(via `updateStateBoundaryConditions`). Inside `Ck`/`Ce` there are
+`0.5*(mag(x)+x)` ReLU clips (`DADynamicKEqn.C:44,71`), `KK.clamp_min(SMALL)` /
+`max(KK, Zero)` (`:69,312`), `pow(KK,1.5)` (`:65`) and
+`filter_(magSqr(MM)) + VSMALL` (`:41`, VSMALL ≈ 1e-300 → catastrophic
+amplification if `MM ≈ 0`). All branches are fixed at record time, so these
+cannot alone make the tape non-linear, but they are the prime suspects for the
+wild `∂kRes/∂U` column. Also re-read the U path
+(`DAResidualContrailFoam.C:140–146`, looks right: `URes_ = (UEqn & U_) +
+fvc::grad(p_)`, `UEqn.relax(1.0)`).
 
-D2 recon findings (existing machinery — no new classes needed):
-- `src/adjoint/DAFunction/DAFunctionPatchMean.C`: area-weighted patch mean; dict: `type:"patchMean"`, `source:"patchToFace"`, `patches:[...]`, `scale`, `varName`/`varType`/`index` (index readEntry required even for scalar).
-- `src/adjoint/DATimeOp/DATimeOpAverage.C`: unweighted step-mean, `dFScaling=1/N`.
-- `DASolver::getTimeOpRange` (DASolver.C:424): window = trailing `nStepsFrac` (default 0.2) of steps → emulate [t0,t1] by `endTime=t1`, `nStepsFrac=(t1-t0)/endTime`.
-- **Bug to fix first:** `functionTimeSteps_[idxI][listIndex]=functionVal` (DASolver.C:369) unguarded; list sized `round(endTime/deltaT)` (DASolver.C:584) → OOB if dt shrinks or case restarts at nonzero timeIndex. Guard: resize-on-demand to `listIndex+1` (zero-fill) before the store.
-- Wiring already live: `setDAFunctionList()` via `createAdjoint.H:31`; per-step `calcAllFunctions(printToScreen_)` at `DAContrailFoam.C:178`; `primalFinalTimeIndex_` set at `DAContrailFoam.C:208`; empty `function` dict → early return (DASolver.C:342).
-- Python access: `PYDAFOAM.evalFunctions` → `solver.getTimeOpFuncVal(name)` (pyDAFoam.py:926–933); `function` is a standard pyDAFoam option (line 882).
-- Reference ground truth: case `system/controlDict` has `functions/fieldAverage1` (line 377: `timeStart 0.0`, `executeInterval 1`, `writeControl writeTime`, fields U/T/rho/Sw_local mean+prime2Mean, `base time`); `0.06/TMean` exists in `da_long`. OF fieldAverage IS dt-weighted (`fieldAverageItem.C:137` `totalTime_ += deltaTValue`); DAFoam `DATimeOpAverage` is NOT → quantify difference in validation (or add dt-weighting if user wants exactness). Unverified: whether fieldAverage averages boundary fields (no `boundaryField` hits in fieldAverageTemplates.C) — check `0.06/TMean` header for boundary values before relying on patch comparison.
-- Driver: `work/scripts/stage3_primal_compare.py` (host `/Users/lbosc/dafoam-source-docker/work/scripts/`, not a git repo) `mode da` builds `daOptions={"solverName":"DAContrailFoam"}` → inject `"function": {...}` dict there. Container cases at `/tmp/stage3/{da,of}_long` (+ `da_s2`, `da_t*`, `of_t*` step-gate dirs). `da_long.log`: startup ~6 s, run stopped at t≈0.076; validation run must copy case and shrink `endTime` (e.g. 0.006–0.012, `writeInterval` matching).
-- Build after any C++ edit: `docker exec -e COMPILE_DAFOAM_NOAD=1 dafoam-dev bash --noprofile --norc /workspace/src/cassandra/dafoam_env_doc/build_dafoam_source.sh`; authoritative check = grep `logs/dafoam-Allmake-latest.log` for `error` (status file lies). `pkill` gotcha: use `pkill -f "contrail[F]oam"`.
+**Success criteria after (a)+(b):** `tmp_linearity.py` additivity drops to
+~1e-16 **and** `tmp_sigma_test.py` shows shell+diag/full_pc converging.
 
-## 3. NEXT STEPS (DIRECT PROMPTS)
+## 5. Exact restart commands (host is zsh — quote everything)
 
-- [Prompt 1, DONE as `f33eab6`]: D2 implementation (bounds guard, rebuild, `--func`, validation vs fieldAverage1, runbook record) — see runbook "Phase D2".
-- [Prompt 2, DONE as `fef5cc5`]: error handling for the D2 objective path —
-  `primalFinalTimeIndex_ == 0` fatal in `getTimeOpFuncVal`/`getdFScaling`,
-  unknown-function fatal in `getTimeOpFuncVal` (existing one verified in
-  `getdFScaling`), empty-window guards in `DATimeOpAverage`/`Final`/`Max`,
-  `areaSum_ <= 0` fatal in `DAFunctionPatchMean`; five failure-case runs
-  verified (runbook "Phase D2 hardening"). Side finding: `"patches": []`
-  with `patchToFace` segfaults during `PYDAFOAM` init (unisolated, follow-up).
-- [Prompt 3 / D3, DONE]: plan in `DAContrailFoam_phaseD3_sensitivity_plan.md`
-  (control = jet velocity scale α in `0/U`, objective = `meanTOutlet`,
-  fixed dt 1e-5, Tier-1 [0.02, 0.06] s / Tier-2 [0.1, 0.3] s windows,
-  R1–R4 repeatability, G1–G7 acceptance, ≈8.6 h Tier-1 matrix).
-- [Prompt 4 / D4, DONE]: audit in `DAContrailFoam_phaseD4_adr_audit.md`
-  (non-smooth inventory, coded-BC runtime-compile blocker, reduceIO replay +
-  `getdFScaling` time-average path, build/test gates G1–G6, FD acceptance
-  1e-4 on the 0.012 s `meanTOutlet` window).
-- [D3 Tier-1, DONE 2026-10-01]: run matrix executed on a user-approved
-  coarse mesh (14/20/60 = 78,960 cells, dt 1.25e-5, 4800 steps, window
-  [0.02, 0.06] = last 3200 samples, `nStepsFrac` 0.6667; 6 matrix runs +
-  series cross-check run + 0.15 s diagnostic probe). Verdict: G1/G2/G3/G7
-  PASS (bit-identical determinism, plumbing 5.7e-13, Co 0.3146, all
-  `primalFail=0`); G4/G5/G6 FAIL — window is non-stationary (plume arrival
-  ramp + ~0.07 s outlet oscillation), so per plan the sensitivity in this
-  window is reported **not identifiable at this window length**; no gradient
-  claim. Secondary plateau FD [0.01, 0.03]: slopes 0.028061/0.028074 agree
-  to 0.048 %, dJ/dα ≈ +2.91e-04 K per m/s. Full record: runbook "Phase D3
-  Tier-1 execution"; analysis: `work/scripts/d3_sensitivity_analysis.py`.
-- Next: (a) optional Tier-2 [0.1, 0.3] on explicit request (endTime 0.3,
-  24000 steps, same `nStepsFrac`; expect ~4 h contended; σ_J projection
-  0.028 K → G5 may still fail — re-measure, don't assume); (b) on explicit
-  request, ADR/ADF rebuild starting at D4 gate G1 through G5 (note:
-  `libDASolverADR.so` has 28 `DAContrailFoam` symbols but predates the
-  D2/Prompt-2 edits; `libDASolverADF.so` has none — joint rebuild required).
-  Optional D2 follow-ups: dt-weighted `timeOp`, recompute-from-t0 on restart.
-  Do NOT commit unless the user explicitly asks.
+```bash
+# 0. sanity: container up, scripts visible
+docker exec dafoam-dev bash --noprofile --norc -c 'ls /workspace/scripts | head'
+
+# 1. rebuild after any C++ edit (0 errors required, then G2 MUST re-run)
+work/scripts/d4_rebuild_dasolver.sh
+# G2 bitwise parity
+docker exec dafoam-dev bash --noprofile --norc -c 'cd /workspace && \
+  D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python scripts/d4_g2_residual_parity.py ... ; \
+  D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python scripts/d4_g2_compare.py ... '
+
+# 2. dynamicCode rule BEFORE every AD run
+docker exec dafoam-dev find /tmp/stage3/probe_coarse/dynamicCode -name '*SHA1Digest*' -delete
+
+# 3. additivity + GMRES verification (the two success criteria)
+docker exec dafoam-dev bash --noprofile --norc -c 'cd /workspace && \
+  D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python scripts/tmp_linearity.py \
+  /tmp/stage3/probe_coarse > /workspace/logs/g5_linearity.log 2>&1; echo "EXIT=$?" >> /workspace/logs/g5_linearity.log'
+
+docker exec dafoam-dev bash --noprofile --norc -c 'cd /workspace && \
+  D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python scripts/tmp_sigma_test.py \
+  /tmp/stage3/probe_coarse > /workspace/logs/g5_sigma.log 2>&1; echo "EXIT=$?" >> /workspace/logs/g5_sigma.log'
+
+# 4. canonical G5 gate table (seconds)
+docker exec dafoam-dev bash --noprofile --norc -c 'cd /workspace && \
+  D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python scripts/d4_g5_analysis.py \
+  --logdir /workspace/logs > /workspace/logs/g5_analysis.log 2>&1; \
+  echo "EXIT=$?" >> /workspace/logs/g5_analysis.log'
+```
+
+## 6. Where everything lives
+
+- Repo `work/src/dafoam`, branch `feature/contrailfoam-primal-wrapper`, HEAD
+  `cfb88d5` + **uncommitted** edits (runbook, handover, gate scripts).
+  **Commit only on explicit request.**
+- Container `dafoam-dev`, 10 cores, ~7 GB cgroup, **no swap, no MPI** ⇒
+  `PC_ASM` = single subdomain = global ILU. Host `work/` = container
+  `/workspace/`; scripts `work/scripts/` = `/workspace/scripts`; logs
+  `work/logs/` = `/workspace/logs`.
+- **Environment:** `D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python …`; never a
+  bare `python`; `rm -rf <case>/dynamicCode` when `WM_AD_MODE` changes.
+- **Cases are container-local** `/tmp/stage3/` — lost if the container is
+  recreated. Present: `probe_coarse` (9,870 cells / 100 steps, holds
+  `full_pc.bin`, `pc_rdm.bin`, `pc_rdm_fvm.bin`, `b_real_dfdw.npy`,
+  `sol_real_nofvm.npy`), `probe_rev100`, `d4_g5_adr`, the FD/G4b set.
+  Rebuild any probe with
+  `d4_alpha_setup.py --writeControl timeStep --writeInterval 1`.
+- **Logs of this session:** `g5_fd_u.log`, `g5_fd_kcheck.log`,
+  `g5_u_defect.log`, `g5_linearity{,2,3}.log`, `g5_pc_ad_side.log`,
+  `g5_sigma.log`, `g5_shell_consistency2.log`, `g5_block_matrix.log`,
+  `g5_control.log`, `g5_analysis.log`.
+- **Do NOT retry:** ILU/LU on the PC matrices (exit 137); the full
+  78,960-cell ADR sweep (~20 GB vs 7.75 GiB); `adjEqnSolMethod="fixedPoint"`
+  for the real sweep (must be `"Krylov"`); `getDeltaT`/`getEndTime` under AD
+  (`DASolvers.H:344,451,462`).
+
+## 7. Sequencing to G5 → G6
+
+1. Fix (a) + audit (b); rebuild; **re-run G2 bitwise**.
+2. Verify: `tmp_linearity.py` additivity ~1e-16, `tmp_sigma_test.py`
+   shell converging with `pc_rdm`/`diag(full_pc)`.
+3. Switch `d4_g5_adr_reverse.py` loop (line 245) from `solveAdjointFP`
+   (base fatal `DASolver.C:3711`) to the Krylov solve with
+   `adjEqnSolMethod="Krylov"`, per-step PC refresh, safe tape ordering.
+4. Run the 100-step coarse ADR sweep, verify ADR primal J parity, produce
+   dJ/dα, feed into `d4_g5_analysis.py` → full gate table → **G5 verdict
+   under the D-c rule** (state which rule satisfied).
+5. **G6:** record G1–G5 evidence in the runbook, flip the prompt-pack
+   ADR/ADF bullet and the audit non-claim line to verified.
+6. **Report on D-a:** `calcPCMatWithFvMatrix` = harmful negative result;
+   revise runbook blocker #3 and the `fixedPoint` note; revert fix 2.
+7. **Update `work/src/cassandra/dafoam_env_doc/texdir_doc/contrailfoam_dafoam_math.tex`**
+   (467 lines) with the C++ changes and the theoretical model — user
+   directive, do it once the C++ side settles.

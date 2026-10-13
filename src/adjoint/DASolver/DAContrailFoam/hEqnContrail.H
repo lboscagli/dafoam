@@ -1,5 +1,7 @@
 // Energy equation for DAContrailFoam
-// Ported from CASSANDRA contrailFoam/hEqn_aero.H and aligned with DAResidualContrailFoam
+// Ported from CASSANDRA contrailFoam/hEqn_aero.H and aligned with
+// DAResidualContrailFoam (Prompt 17: time-lagged PBE latent-heat source,
+// flag-gated; off-path identical to the P16 form)
 
 {
     volScalarField& he = thermo.he();
@@ -23,6 +25,11 @@
      ==
         fvOptions(rho, he)
     );
+
+    if (heatCouplingActive_)
+    {
+        hEqn += latentSource;
+    }
 
     hEqn.relax();
     fvOptions.constrain(hEqn);

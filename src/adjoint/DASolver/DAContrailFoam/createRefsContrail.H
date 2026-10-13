@@ -21,6 +21,26 @@ surfaceScalarField& phi = *phiPtr_;
 volScalarField& K = *KPtr_;
 volScalarField& dpdt = *dpdtPtr_;
 
+// Aerosol moment fields (six owning per-phase lists, canonical order
+// Y_M{0,1}_{a,l,i} matching CASSANDRA createFields.H)
+PtrList<volScalarField>& Y_M0_a = Y_M0_aPtr_();
+PtrList<volScalarField>& Y_M1_a = Y_M1_aPtr_();
+PtrList<volScalarField>& Y_M0_l = Y_M0_lPtr_();
+PtrList<volScalarField>& Y_M1_l = Y_M1_lPtr_();
+PtrList<volScalarField>& Y_M0_i = Y_M0_iPtr_();
+PtrList<volScalarField>& Y_M1_i = Y_M1_iPtr_();
+
+// Gas-phase coupling and saturation fields (Prompt 17 PBE step)
+volScalarField& vaporSink = vaporSinkPtr_();
+volScalarField& latentSource = latentSourcePtr_();
+volScalarField& Xv_local = Xv_localPtr_();
+volScalarField& pv_local = pv_localPtr_();
+volScalarField& Sw_local = Sw_localPtr_();
+volScalarField& Si_local = Si_localPtr_();
+
+// Water vapour species index for the H2O mass-coupling source (-1 = absent)
+const label iH2O = composition.species().find("H2O");
+
 // Turbulence
 compressible::turbulenceModel& turbulence = *turbulencePtr_;
 

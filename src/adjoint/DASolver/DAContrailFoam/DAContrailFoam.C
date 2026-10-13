@@ -23,7 +23,25 @@ DAContrailFoam::DAContrailFoam(char* argsAll, PyObject* pyOptions)
       turbulencePtr_(nullptr),
       daTurbulenceModelPtr_(nullptr),
       pressureControlPtr_(nullptr),
-      MRFPtr_(nullptr)
+      MRFPtr_(nullptr),
+      Y_M0_aPtr_(nullptr),
+      Y_M1_aPtr_(nullptr),
+      Y_M0_lPtr_(nullptr),
+      Y_M1_lPtr_(nullptr),
+      Y_M0_iPtr_(nullptr),
+      Y_M1_iPtr_(nullptr),
+      aerosolActive_(false),
+      massCouplingActive_(false),
+      heatCouplingActive_(false),
+      vaporSinkPtr_(nullptr),
+      latentSourcePtr_(nullptr),
+      Xv_localPtr_(nullptr),
+      pv_localPtr_(nullptr),
+      Sw_localPtr_(nullptr),
+      Si_localPtr_(nullptr)
+#if !defined(CODI_ADF) && !defined(CODI_ADR)
+      , aerosolMicrophysicsPtr_(nullptr)
+#endif
 {
 }
 
@@ -166,6 +184,23 @@ label DAContrailFoam::solvePrimal()
 
         // CASSANDRA contrailFoam.C: rho = thermo.rho() after the PIMPLE loop
         rho = thermo.rho();
+
+        #include "momentTransportContrail.H"
+
+        // Prompt 17: local PBE step after moment transport
+        // (CASSANDRA contrailFoam.C: solveTransportStep -> solvePBEStep).
+        // No PBE adjoint exists: derivative work is PBE-off only.
+        if (aerosolActive_)
+        {
+#if !defined(CODI_ADF) && !defined(CODI_ADR)
+            #include "solvePBEContrail.H"
+#else
+            FatalErrorInFunction
+                << "aerosolActive = true is not supported in AD builds: "
+                << "the PBE step is double-only and no PBE adjoint exists."
+                << exit(FatalError);
+#endif
+        }
 
         if (this->validateStates())
         {

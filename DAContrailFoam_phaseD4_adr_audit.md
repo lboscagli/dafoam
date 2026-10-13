@@ -4,6 +4,12 @@ Status: audit complete (documentation only — **no code edits, no AD rebuild**
 in this phase, per the prompt-pack gate: the ADR/ADF rebuild happens only on
 explicit request, after this checklist is agreed).
 
+> **Execution status 2026-10-06:** the ADR rebuild and gates were executed in
+> sessions 2026-10-01..06. **G1 PASS, G2 PASS (re-run bitwise after the D-a
+> C++ rebuild), G3 PASS**, G4/G4b DONE, **G5 FD side PASS / AD side not yet
+> evaluable**, G6 blocked on G5. Evidence: `DAContrailFoam_runbook.md` →
+> Phase D4; restart prompts: `DAContrailFoam_session_handover.md`.
+
 **Non-claim:** no ADR/ADF support is claimed for `DAContrailFoam` anywhere in
 this repository until gate **G5** (finite-difference validation of one
 short-window mean objective) passes. The primal LES evidence from Phase C is

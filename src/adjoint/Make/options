@@ -1,3 +1,5 @@
+CASSANDRA_ROOT ?= /workspace/src/cassandra
+
 EXE_INC = \
     -Wno-old-style-cast \
     -Wno-conversion-null \
@@ -28,6 +30,7 @@ EXE_INC = \
     -I../include \
     -I../include/VoF \
     -I$(DAFOAM_ROOT_PATH)/OpenFOAM/Hisa4DAFoam/src/lnInclude \
+    -I$(CASSANDRA_ROOT)/src/aerosolMicrophysics/lnInclude \
     -I$(PETSC_DIR)/include \
     -I$(PETSC_DIR)/$(PETSC_ARCH)/include \
     $(shell mpicc -show | grep -o '\-I[^ ]*') \
@@ -57,3 +60,10 @@ LIB_LIBS = \
     $(shell mpicc -show | grep -o '\-L[^ ]*') \
     $(shell python3-config --ldflags) \
     -fno-lto
+
+# CASSANDRA PBE lib (double-only): orig builds construct aerosolMicrophysics;
+# AD builds must not carry the DT_NEEDED so they load without the lib present.
+ifeq ($(WM_AD_MODE),)
+LIB_LIBS += \
+    -L$(CASSANDRA_ROOT)/platforms/linux64GccDPInt32Opt/lib -laerosolMicrophysics
+endif

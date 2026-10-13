@@ -41,6 +41,33 @@ DAStateInfoContrailFoam::DAStateInfoContrailFoam(
 
     daModel.correctModelStates(stateInfo_["modelStates"]);
 
+    const label nMomentModes =
+        mesh.time().controlDict().getOrDefault<label>("nAerosolModes", 0);
+    const word momentPhase[3] = {"a", "l", "i"};
+    for (label j = 0; j < nMomentModes; ++j)
+    {
+        for (label ph = 0; ph < 3; ++ph)
+        {
+            for (label q = 0; q < 2; ++q)
+            {
+                const word mState =
+                    "Y_M" + Foam::name(q) + "_" + momentPhase[ph]
+                  + "_mode" + Foam::name(j);
+                stateInfo_["volScalarStates"].append(mState);
+
+                const word mRes = mState + "Res";
+                stateResConInfo_.set(
+                    mRes,
+                    {
+                        {"U", "p", "T", "O2", "CO2", "H2O", "nut", "phi", mState},
+                        {"U", "p", "T", "O2", "CO2", "H2O", "nut", mState},
+                        {"U", "p", "T", "O2", "CO2", "H2O", mState}
+                    });
+                daModel.correctStateResidualModelCon(stateResConInfo_[mRes]);
+            }
+        }
+    }
+
     /*
     Description:
         Conservative connectivity for the reduced gas-phase-only contrailFoam model.

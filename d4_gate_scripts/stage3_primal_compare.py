@@ -11,7 +11,16 @@ Modes
     fields of its latest time directory are read through the same public API.
 
 --mode cmp --a FILE.npz --b FILE.npz
-    Compare two dumps cell by cell (b is the reference).
+    Compare two dumps cell by cell (b is the reference). Reports max-abs,
+    max-rel and relative-L2 per field; with --times-a/--times-b also the
+    output-time lists and their agreement.
+
+--mode times --case DIR --out FILE
+    Write the sorted numeric time directories of DIR (one per line).
+
+--mode dts --log FILE
+    Parse `Time = <t>` lines from a solver log: step count, first/last
+    time, and the unique deltaT values actually taken.
 
 --func (mode da only)
     Inject the meanTOutlet objective (area-weighted patch mean of T on the
@@ -30,8 +39,69 @@ import sys
 import numpy as np
 
 
-SCALARS = ["p", "T", "O2", "CO2", "H2O", "k", "nut", "rho"]
+SCALARS = ["p", "T", "O2", "CO2", "H2O", "k", "nut", "rho", "alphat"]
 VECTORS = ["U"]
+
+
+def list_times(case):
+    """Sorted numeric time directories of a case (Prompt 12: time-step /
+    output-time agreement)."""
+    vals = []
+    for name in os.listdir(case):
+        try:
+            vals.append(float(name))
+        except ValueError:
+            continue
+    return sorted(vals)
+
+
+def dump_times(case, out_path):
+    vals = list_times(case)
+    with open(out_path, "w") as fh:
+        fh.write("\n".join("%.9g" % v for v in vals) + "\n")
+    print("STAGE3: %d times -> %s" % (len(vals), out_path), flush=True)
+    print("STAGE3: times %s" % " ".join("%.9g" % v for v in vals), flush=True)
+    return 0
+
+
+def report_dts(log_path):
+    """Parse `Time = <t>` lines from a solver log: step count, sequence,
+    and the unique deltaT values actually taken."""
+    steps = []
+    with open(log_path) as fh:
+        for line in fh:
+            if line.startswith("Time = "):
+                try:
+                    steps.append(float(line.split()[2]))
+                except (IndexError, ValueError):
+                    pass
+    if not steps:
+        print("STAGE3: dts FAIL (no Time lines in %s)" % log_path)
+        return 1
+    dts = [b - a for a, b in zip([0.0] + steps[:-1], steps)]
+    uniq = sorted(set(round(d, 15) for d in dts))
+    print("STAGE3: dts %s nSteps=%d t0=%.9g tn=%.9g uniqueDeltaT=%s"
+          % (log_path, len(steps), steps[0], steps[-1],
+             " ".join("%.9g" % d for d in uniq)))
+    return 0
+
+
+def compare_times(a_path, b_path):
+    ta = [float(x) for x in open(a_path) if x.strip()]
+    tb = [float(x) for x in open(b_path) if x.strip()]
+    print("STAGE3: times a(%d): %s" % (len(ta), " ".join("%.9g" % v for v in ta)))
+    print("STAGE3: times b(%d): %s" % (len(tb), " ".join("%.9g" % v for v in tb)))
+    if len(ta) != len(tb):
+        print("STAGE3: times FAIL (count differs)")
+        return 1, False
+    if not ta:
+        print("STAGE3: times FAIL (empty)")
+        return 1, False
+    max_abs = max(abs(x - y) for x, y in zip(ta, tb))
+    print("STAGE3: times maxAbsDiff=%.3e" % max_abs)
+    ok = max_abs <= 1e-12
+    print("STAGE3: times %s" % ("AGREE" if ok else "DIFFER"))
+    return 0, ok
 
 
 def _initSolver_original_only(self):
@@ -107,19 +177,21 @@ def compare(a_path, b_path, rtol):
         return 1
 
     ok = True
-    print("STAGE3: %-10s %14s %14s %14s %10s"
-          % ("field", "maxAbsDiff", "maxAbsRef", "maxRelDiff", "verdict"))
+    print("STAGE3: %-10s %14s %14s %14s %14s %10s"
+          % ("field", "maxAbsDiff", "maxAbsRef", "maxRelDiff", "relL2", "verdict"))
     for name in SCALARS + VECTORS:
         da = a[name]
         db = b[name]
         max_abs = float(np.max(np.abs(da - db)))
         max_ref = float(np.max(np.abs(db)))
         max_rel = max_abs / max(max_ref, 1e-300)
+        ref_l2 = float(np.linalg.norm(db))
+        rel_l2 = float(np.linalg.norm(da - db)) / max(ref_l2, 1e-300)
         verdict = "OK" if max_rel <= rtol else "DIFF"
         if max_rel > rtol:
             ok = False
-        print("STAGE3: %-10s %14.6e %14.6e %14.6e %10s"
-              % (name, max_abs, max_ref, max_rel, verdict))
+        print("STAGE3: %-10s %14.6e %14.6e %14.6e %14.6e %10s"
+              % (name, max_abs, max_ref, max_rel, rel_l2, verdict))
 
     # k is a small part of the cell energy; also judge its error against the
     # total kinetic energy TKE = k + 0.5*|U|^2 of the reference (b), both
@@ -143,8 +215,8 @@ def compare(a_path, b_path, rtol):
         verdict = "OK" if rel <= rtol else "DIFF"
         if rel > rtol:
             ok = False
-        print("STAGE3: %-10s %14.6e %14.6e %14.6e %10s"
-              % (tag, max_abs, max_ref, rel, verdict))
+        print("STAGE3: %-10s %14.6e %14.6e %14.6e %14.6e %10s"
+              % (tag, max_abs, max_ref, rel, rel, verdict))
 
     print("STAGE3 RESULT: %s" % ("PASS" if ok else "FAIL"), flush=True)
     return 0 if ok else 1
@@ -152,12 +224,18 @@ def compare(a_path, b_path, rtol):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=["da", "of", "cmp"])
+    parser.add_argument("--mode", required=True,
+                        choices=["da", "of", "cmp", "times", "dts"])
     parser.add_argument("--case")
+    parser.add_argument("--log", help="solver log for --mode dts")
     parser.add_argument("--out")
     parser.add_argument("--a")
     parser.add_argument("--b")
     parser.add_argument("--rtol", type=float, default=1e-6)
+    parser.add_argument("--times-a", help="time-list file for side a "
+                        "(cmp mode: report output-time agreement)")
+    parser.add_argument("--times-b", help="time-list file for side b "
+                        "(cmp mode: report output-time agreement)")
     parser.add_argument(
         "--func",
         action="store_true",
@@ -173,8 +251,20 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.mode == "times":
+        raise SystemExit(dump_times(args.case, args.out))
+
+    if args.mode == "dts":
+        raise SystemExit(report_dts(args.log))
+
+    times_ok = True
     if args.mode == "cmp":
-        raise SystemExit(compare(args.a, args.b, args.rtol))
+        rc = compare(args.a, args.b, args.rtol)
+        if args.times_a and args.times_b:
+            trc, times_ok = compare_times(args.times_a, args.times_b)
+            if trc != 0:
+                rc = rc or trc
+        raise SystemExit(rc if times_ok else 1)
 
     if args.func and args.mode != "da":
         raise SystemExit("--func requires --mode da (a primal run to average)")

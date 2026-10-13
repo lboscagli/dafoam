@@ -79,7 +79,7 @@ Progress log (last updated after Phase C validation and the outlet-BC investigat
   [0.1, 0.3] deferred by user decision. Remaining work: optional Tier-2; on
   explicit request rebuild ADR/ADF starting at D4 gate G1 with acceptance at G5.
   Session state + resume prompts: `DAContrailFoam_session_handover.md`.
-- ADR/ADF: AD libs are stale (`libDASolverADR.so` Sep 21 — has 28 `DAContrailFoam` symbols but predates the D2/Prompt-2 edits; `libDASolverADF.so` Sep 15 — **no** `DAContrailFoam`); the D4 audit is written (`DAContrailFoam_phaseD4_adr_audit.md`) — rebuild only when explicitly requested (joint ADR+ADF), then gates G1→G5 apply (no "ADR support" claim before G5).
+- ADR/ADF: **ADR was rebuilt and gated in phase D4 (sessions 2026-10-01..06)** — G1/G2/G3 PASS (G2 bitwise residual parity re-run after the D-a C++ rebuild), G4/G4b done, G5 FD side PASS (canonical table `logs/g5_analysis.log`), **G5 AD side not yet evaluable** and G6 blocked on it, so **no "ADR support" claim before G5 passes**. ADF remains unused (its forward tangent diverges; the number must come from the ADR reverse sweep). Audit: `DAContrailFoam_phaseD4_adr_audit.md`; gate evidence: `DAContrailFoam_runbook.md` → Phase D4.
 - `reduceIO` intermediate writes omit `N2`, `nut`, `alphat`, `rho` (and `uniform/time`); comparison scripts must not expect them in intermediate time dirs.
 - `DAField.C:1137` hard-codes `turbDict.subDict("RAS")` — dormant because default `primalBC = {}` (fires only with `useWallFunction`), but must be generalized before wall-function LES use.
 - aerosol/PBE physics (Phase E, intentionally deferred)

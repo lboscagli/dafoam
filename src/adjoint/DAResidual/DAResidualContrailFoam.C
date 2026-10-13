@@ -83,6 +83,46 @@ DAResidualContrailFoam::DAResidualContrailFoam(
       - fvOptions_(rho_, U_)
     );
     fvOptions_.constrain(initUEqn);
+
+    const label nMomentModes =
+        mesh_.time().controlDict().getOrDefault<label>("nAerosolModes", 0);
+    const word momentPhase[3] = {"a", "l", "i"};
+    for (label j = 0; j < nMomentModes; ++j)
+    {
+        for (label ph = 0; ph < 3; ++ph)
+        {
+            for (label q = 0; q < 2; ++q)
+            {
+                const word mState =
+                    "Y_M" + Foam::name(q) + "_" + momentPhase[ph]
+                  + "_mode" + Foam::name(j);
+                momentNames_.append(mState);
+
+                const dimensionSet mResDims =
+                    rho_.dimensions()
+                  * mesh_.thisDb().lookupObject<volScalarField>(mState).dimensions()
+                  / dimTime;
+
+                momentRes_.append
+                (
+                    new volScalarField
+                    (
+                        IOobject
+                        (
+                            mState + "Res",
+                            mesh_.time().timeName(),
+                            mesh_,
+                            IOobject::NO_READ,
+                            IOobject::NO_WRITE
+                        ),
+                        mesh_,
+                        dimensionedScalar(mState + "Res", mResDims, 0.0),
+                        zeroGradientFvPatchField<scalar>::typeName
+                    )
+                );
+            }
+        }
+    }
 }
 
 void DAResidualContrailFoam::clear()
@@ -100,6 +140,10 @@ void DAResidualContrailFoam::clear()
     O2Res_.clear();
     CO2Res_.clear();
     H2ORes_.clear();
+    forAll(momentRes_, mi)
+    {
+        momentRes_[mi].clear();
+    }
 }
 
 void DAResidualContrailFoam::calcResiduals(const dictionary& options)
@@ -268,6 +312,53 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
     H2ORes_ = H2OEqn & H2O_;
     normalizeResiduals(H2ORes);
 
+    forAll(momentNames_, mi)
+    {
+        const word& mStateName = momentNames_[mi];
+        volScalarField& mState = const_cast<volScalarField&>(
+            mesh_.thisDb().lookupObject<volScalarField>(mStateName));
+
+        tmp<fvScalarMatrix> tMEqn
+        (
+            isPC
+            ? tmp<fvScalarMatrix>
+              (
+                  new fvScalarMatrix
+                  (
+                      fvm::ddt(rho_, mState)
+                    + fvm::div(phi_, mState, "div(pc)")
+                    - fvm::laplacian(turbulence_.muEff()/Sc_, mState)
+                   ==
+                      fvOptions_(rho_, mState)
+                  )
+              )
+            : tmp<fvScalarMatrix>
+              (
+                  new fvScalarMatrix
+                  (
+                      fvm::ddt(rho_, mState)
+                    + fvm::div(phi_, mState)
+                    - fvm::laplacian(turbulence_.muEff()/Sc_, mState)
+                   ==
+                      fvOptions_(rho_, mState)
+                  )
+              )
+        );
+        fvScalarMatrix& MEqn = tMEqn.ref();
+        MEqn.relax(1.0);
+        fvOptions_.constrain(MEqn);
+        momentRes_[mi] = MEqn & mState;
+
+        if (!daOption_.getOption<wordList>("normalizeResiduals").found(
+                mStateName + "Res"))
+        {
+            forAll(momentRes_[mi], cellI)
+            {
+                momentRes_[mi][cellI] *= mesh_.V()[cellI];
+            }
+        }
+    }
+
     // CASSANDRA hEqn_aero.H with PBE heat coupling disabled.
     K_ = 0.5*magSqr(U_);
     dpdt_ = fvc::ddt(p_);
@@ -374,7 +465,50 @@ void DAResidualContrailFoam::updateIntermediateVariables()
     // multicomponent composition fields. The runtime thermo model then updates
     // psi, molecular transport, thermal transport, and temperature boundaries.
     he_ = thermo_.he(p_, T_);
+
+    // hePsiThermo::correct() rewrites T from he
+    // (hePsiThermo::calculate(): TCells[celli] = mixture_.THE(hCells[celli],
+    // pCells[celli], TCells[celli]), and the same for the non-fixed patches
+    // of T.boundaryField()). T is registered as a reverse-AD input state in
+    // DASolver::registerStateVariableInput4AD, but the temperature residual
+    // is the enthalpy equation (TRes_ = hEqn & he_), which reaches T only
+    // through he_/rho/psi/mu: the reverse sweep therefore accumulates the
+    // adjoint into the index he_ was built from, while
+    // DASolver::assignStateGradient2Vec reads T[cellI].getGradient() on the
+    // post-rewrite index -- which no residual depends on -- and returns
+    // exactly zero for every T row of dRdW^T (measured: 9870/9870 zero rows
+    // on the 9870-cell benchmark mesh, 9833 flagged rows on the full mesh).
+    // Snapshot T while it still carries the registered index and put it back
+    // after correct(), so the state and its tape index survive. THE() solves
+    // HE(p, Tnew) = he starting from T = the value just used to build he, so
+    // the converged result is bit-identical to T; the restore is therefore
+    // numerically neutral and only repairs the tape index. psi/mu/alpha are
+    // evaluated inside calculate() and are unaffected by the restore.
+    const scalarField Tsnap(T_.primitiveField());
+    const auto& TbIn = T_.boundaryField();
+    List<scalarField> TsnapB(TbIn.size());
+    forAll(TbIn, patchi)
+    {
+        TsnapB[patchi] = scalarField(TbIn[patchi]);
+    }
+
     thermo_.correct();
+
+    scalarField& TCells = T_.primitiveFieldRef();
+    forAll(TCells, cellI)
+    {
+        TCells[cellI] = Tsnap[cellI];
+    }
+    auto& TbOut = T_.boundaryFieldRef();
+    forAll(TbOut, patchi)
+    {
+        auto& pf = TbOut[patchi];
+        const scalarField& snap = TsnapB[patchi];
+        forAll(pf, facei)
+        {
+            pf[facei] = snap[facei];
+        }
+    }
 
     // psiReactionThermo returns rho from the current pressure and psi fields.
     rho_ = thermo_.rho();
@@ -396,6 +530,13 @@ void DAResidualContrailFoam::correctBoundaryConditions()
     O2_.correctBoundaryConditions();
     CO2_.correctBoundaryConditions();
     H2O_.correctBoundaryConditions();
+
+    forAll(momentNames_, mi)
+    {
+        const_cast<volScalarField&>(
+            mesh_.thisDb().lookupObject<volScalarField>(momentNames_[mi])
+        ).correctBoundaryConditions();
+    }
 
     // Preserve the standalone algebraic reconstruction on boundaries as well;
     // do not independently correct N2 afterward because that can violate the

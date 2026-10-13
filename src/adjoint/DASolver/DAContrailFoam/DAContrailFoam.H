@@ -15,6 +15,10 @@
 #include "pimpleControlDF.H"
 #include "pressureControl.H"
 
+#if !defined(CODI_ADF) && !defined(CODI_ADR)
+#include "aerosolMicrophysics.H"
+#endif
+
 namespace Foam
 {
 
@@ -54,6 +58,36 @@ protected:
 
     /// MRF zone list pointer
     autoPtr<IOMRFZoneListDF> MRFPtr_;
+
+    /// aerosol moment fields (6 per mode, owning per-phase lists)
+    autoPtr<PtrList<volScalarField>> Y_M0_aPtr_;
+    autoPtr<PtrList<volScalarField>> Y_M1_aPtr_;
+    autoPtr<PtrList<volScalarField>> Y_M0_lPtr_;
+    autoPtr<PtrList<volScalarField>> Y_M1_lPtr_;
+    autoPtr<PtrList<volScalarField>> Y_M0_iPtr_;
+    autoPtr<PtrList<volScalarField>> Y_M1_iPtr_;
+    label nMomentModes_ = 0;
+
+    /// aerosol/PBE control switches (controlDict; default off so existing
+    /// cases keep bitwise P16 behaviour)
+    Switch aerosolActive_;
+    Switch massCouplingActive_;
+    Switch heatCouplingActive_;
+
+    /// time-lagged PBE gas coupling fields (NO_READ: reset on restart)
+    autoPtr<volScalarField> vaporSinkPtr_;
+    autoPtr<volScalarField> latentSourcePtr_;
+
+    /// saturation/diagnostic fields for the PBE step
+    autoPtr<volScalarField> Xv_localPtr_;
+    autoPtr<volScalarField> pv_localPtr_;
+    autoPtr<volScalarField> Sw_localPtr_;
+    autoPtr<volScalarField> Si_localPtr_;
+
+#if !defined(CODI_ADF) && !defined(CODI_ADR)
+    /// CASSANDRA aerosol microphysics (PBE) library model; double-only
+    autoPtr<aerosolMicrophysics> aerosolMicrophysicsPtr_;
+#endif
 
     /// write the mesh together with the reduceIO adjoint states
     label reduceIOWriteMesh_ = 0;

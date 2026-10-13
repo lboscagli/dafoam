@@ -9,4 +9,6 @@ set +e
 source /home/dafoamuser/dafoam/loadDAFoam.sh
 set -e
 [ -z "${WM_AD_MODE:-}" ] || { echo "FATAL: WM_AD_MODE=$WM_AD_MODE set in original env" >&2; exit 3; }
+# libDASolver.so (orig) DT_NEEDs the CASSANDRA double-only PBE lib (Prompt 17)
+export LD_LIBRARY_PATH="/workspace/src/cassandra/platforms/linux64GccDPInt32Opt/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "${CMD[@]}"

@@ -35,4 +35,7 @@ source "$AD_ROOT/etc/bashrc"
 set -e
 [ "$WM_AD_MODE" = "$D4_AD_MODE" ] || { echo "FATAL: $D4_AD_MODE env not active (got WM_AD_MODE=$WM_AD_MODE)" >&2; exit 3; }
 export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$OF_LIB:$OF_LIB/sys-openmpi"
+# orig libDASolver.so (loaded alongside the ADR one) DT_NEEDs the CASSANDRA
+# double-only PBE lib (Prompt 17)
+export LD_LIBRARY_PATH="/workspace/src/cassandra/platforms/linux64GccDPInt32Opt/lib:$LD_LIBRARY_PATH"
 exec "${CMD[@]}"

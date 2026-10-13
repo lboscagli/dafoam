@@ -115,25 +115,35 @@ def main():
                  for i in range(n_expected) if i not in nonzero)),
           flush=True)
 
+    # DAStateInfoContrailFoam + DADynamicKEqn::correctModelStates:
+    # volScalar p T O2 CO2 H2O, volVector U, surfaceScalar phi, model k
     zero_missing = []
-    for name in ("U", "p", "T", "k", "phi"):
+    for name in ("p", "T", "O2", "CO2", "H2O", "U", "phi", "k"):
         if not os.path.exists(os.path.join(case, "0", name)):
             zero_missing.append(name)
-    print("G3: 0/ missing state fields: %s"
-          % (zero_missing or "none"), flush=True)
+    print("G3: 0/ missing state fields: %s" % zero_missing, flush=True)
 
-    # readStateVars() MUST_READs every state, and the first two steps need
-    # time levels at/before t=0, which only exist in the hand-provided 0/
-    # folder (the solver never writes it: the write sits inside the time
-    # loop). Replay the window that is covered entirely by the reduceIO
-    # checkpoint set.
+    # readStateVars() MUST_READs every state, and the first steps need time
+    # levels at/before t=0, which only exist in the hand-provided 0/ folder
+    # (the solver never writes it: the write sits inside the time loop).
+    # With 0/ complete the whole checkpoint set is replayable, including the
+    # first three steps; otherwise fall back to the window that is covered
+    # entirely by checkpointed times.
     delta_t = 1.25e-5
-    first_ckpt = deltas[1]
-    replay_times = [t for t in deltas if t - 2 * delta_t >= first_ckpt - 1e-15]
-    print("G3: replaying %d checkpoints (t from %g to %g); %d early steps "
-          "need 0/ and are skipped"
-          % (len(replay_times), replay_times[0], replay_times[-1],
-             len(deltas) - len(replay_times)), flush=True)
+    if not zero_missing:
+        replay_times = deltas
+        print("G3: replaying %d checkpoints (t from %g to %g); 0/ complete "
+              "so no step is skipped"
+              % (len(replay_times), replay_times[0], replay_times[-1]),
+              flush=True)
+    else:
+        first_ckpt = deltas[1]
+        replay_times = [t for t in deltas
+                        if t - 2 * delta_t >= first_ckpt - 1e-15]
+        print("G3: replaying %d checkpoints (t from %g to %g); %d early steps "
+              "need 0/ and are skipped"
+              % (len(replay_times), replay_times[0], replay_times[-1],
+                 len(deltas) - len(replay_times)), flush=True)
 
     max_diff = 0.0
     last_diff = 0.0
@@ -163,6 +173,7 @@ def main():
 
     checks = {
         "checkpoints >= steps+1": len(deltas) >= n_expected + 1,
+        "0/ holds every state field": not zero_missing,
         "dFScaling window": bool(window_ok),
         "dFScaling in-window value 1/N": bool(
             nonzero and abs(scaling[nonzero[0]] - 1.0 / len(nonzero)) <= 1e-12),
