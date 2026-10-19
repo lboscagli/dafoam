@@ -6,6 +6,7 @@
 \*---------------------------------------------------------------------------*/
 
 #include "DAJacCon.H"
+#include <fstream>
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -299,6 +300,253 @@ void DAJacCon::setupJacCon(const dictionary& options)
 
     label isPrealloc = 0;
     this->setupdRdWCon(stateResConInfo, isPrealloc);
+
+    // D4 debug: probe jacCon_ sparsity for specific rows (env D4_DEBUG_JACCON=1)
+    if (getenv("D4_DEBUG_JACCON") != nullptr)
+    {
+        MatAssemblyBegin(jacCon_, MAT_FINAL_ASSEMBLY);
+        MatAssemblyEnd(jacCon_, MAT_FINAL_ASSEMBLY);
+
+        const label nCells = mesh_.nCells();
+        const word probeStates[3] = {"U", "T", "k"};
+        const label probeCells[3] = {1000, 3000, 500};
+        const word probeRes[3] = {"URes", "TRes", "kRes"};
+
+        for (label rIdx = 0; rIdx < 3; rIdx++)
+        {
+            for (label cIdx = 0; cIdx < 3; cIdx++)
+            {
+                for (label comp = 0; comp < 3; comp++)
+                {
+                    if (probeStates[rIdx] != "U" && comp > 0)
+                    {
+                        continue;
+                    }
+                    PetscInt gRow = daIndex_.getGlobalAdjointStateIndex(
+                        probeStates[rIdx], probeCells[cIdx], comp);
+                    PetscInt nCols;
+                    const PetscInt* cols;
+                    const PetscScalar* vals;
+                    MatGetRow(jacCon_, gRow, &nCols, &cols, &vals);
+                    // bucket by state category using index ranges
+                    const label nU = 3 * nCells;
+                    const label nP = nU + nCells;
+                    const label nT = nP + nCells;
+                    const label nO2 = nT + nCells;
+                    const label nCO2 = nO2 + nCells;
+                    const label nH2O = nCO2 + nCells;
+                    const label nk = nH2O + nCells;
+                    label cnt[8] = {0, 0, 0, 0, 0, 0, 0, 0}; // U p T O2 CO2 H2O k phi
+                    for (PetscInt j = 0; j < nCols; j++)
+                    {
+                        PetscInt c = cols[j];
+                        if (c < nU) cnt[0]++;
+                        else if (c < nP) cnt[1]++;
+                        else if (c < nT) cnt[2]++;
+                        else if (c < nO2) cnt[3]++;
+                        else if (c < nCO2) cnt[4]++;
+                        else if (c < nH2O) cnt[5]++;
+                        else if (c < nk) cnt[6]++;
+                        else cnt[7]++;
+                    }
+                    Info << "D4_DEBUG_JACCON res=" << probeRes[rIdx]
+                         << " state=" << probeStates[rIdx]
+                         << " cell=" << probeCells[cIdx]
+                         << " comp=" << comp
+                         << " gRow=" << gRow
+                         << " nnz=" << nCols
+                         << " byCat: U=" << cnt[0]
+                         << " p=" << cnt[1]
+                         << " T=" << cnt[2]
+                         << " O2=" << cnt[3]
+                         << " CO2=" << cnt[4]
+                         << " H2O=" << cnt[5]
+                         << " k=" << cnt[6]
+                         << " phi=" << cnt[7]
+                         << endl;
+                    MatRestoreRow(jacCon_, gRow, &nCols, &cols, &vals);
+
+                    // D4 P3: is the diagonal (state gRow) in its residual row?
+                    label hasDiag = 0;
+                    MatGetRow(jacCon_, gRow, &nCols, &cols, &vals);
+                    for (PetscInt j = 0; j < nCols; j++)
+                    {
+                        if (cols[j] == gRow)
+                        {
+                            hasDiag = 1;
+                        }
+                    }
+                    MatRestoreRow(jacCon_, gRow, &nCols, &cols, &vals);
+                    Info << "D4_DEBUG_JACCON diag-in-row gRow=" << gRow
+                         << " hasDiag=" << hasDiag << endl;
+                }
+            }
+        }
+
+        // D4 P3: direct pattern entries for state U@1000 (gCol=3000) into the
+        // residual rows that the colored-loop FD shows large responses at.
+        {
+            const PetscInt gCol = daIndex_.getGlobalAdjointStateIndex(
+                "U", 1000, 0);
+            const PetscInt probeRows2[4] = {3000, 23456, 23463, 45947};
+            for (label pi = 0; pi < 4; pi++)
+            {
+                PetscScalar v = -999.0;
+                MatGetValues(jacCon_, 1, &probeRows2[pi], 1, &gCol, &v);
+                Info << "D4_DEBUG_JACCON jacCon(row=" << probeRows2[pi]
+                     << ", col=" << gCol << ")=" << v << endl;
+            }
+            // U-column count + cell lists for TRes 23456/23463 and kRes 45947
+            const PetscInt uRowList[3] = {23456, 23463, 45947};
+            for (label pi = 0; pi < 3; pi++)
+            {
+                const PetscInt rr = uRowList[pi];
+                PetscInt nC;
+                const PetscInt* cP;
+                const PetscScalar* vP;
+                MatGetRow(jacCon_, rr, &nC, &cP, &vP);
+                const label nU = 3 * nCells;
+                label uCnt = 0;
+                label has3000 = 0;
+                for (PetscInt j = 0; j < nC; j++)
+                {
+                    if (cP[j] < nU)
+                    {
+                        uCnt++;
+                    }
+                    if (cP[j] == gCol)
+                    {
+                        has3000 = 1;
+                    }
+                }
+                Info << "D4_DEBUG_JACCON row " << rr << " nnz=" << nC
+                     << " Ucols=" << uCnt << " hasCol3000=" << has3000 << endl;
+                // decode the U-connected cells (cell = col/3) for stencil check
+                word cellList = "";
+                for (PetscInt j = 0; j < nC; j++)
+                {
+                    if (cP[j] < nU)
+                    {
+                        cellList += Foam::name(cP[j] / 3) + " ";
+                    }
+                }
+                Info << "D4_DEBUG_JACCON row " << rr
+                     << " Ucells: " << cellList << endl;
+                MatRestoreRow(jacCon_, rr, &nC, &cP, &vP);
+            }
+
+            // D4 P3: true mesh BFS distance from cell 1000 to 1203 (kRes@1203,
+            // row 45947) and to 1084 (TRes@1084, row 23456), plus the direct
+            // face-neighbour list of cell 1000.
+            {
+                const label c0 = 1000;
+                const labelList& nei = mesh_.cellCells()[c0];
+                word neiList = "";
+                forAll(nei, i)
+                {
+                    neiList += Foam::name(nei[i]) + " ";
+                }
+                Info << "D4_DEBUG_JACCON cell1000 nNei=" << nei.size()
+                     << " neighbours: " << neiList << endl;
+
+                // BFS up to depth 4
+                labelList visited(mesh_.nCells(), -1);
+                visited[c0] = 0;
+                DynamicList<label> frontier(1);
+                frontier.append(c0);
+                const label targets[2] = {1203, 1084};
+                label found[2] = {-1, -1};
+                for (label depth = 1; depth <= 4; depth++)
+                {
+                    DynamicList<label> next;
+                    forAll(frontier, fi)
+                    {
+                        const labelList& cn = mesh_.cellCells()[frontier[fi]];
+                        forAll(cn, i)
+                        {
+                            if (visited[cn[i]] < 0)
+                            {
+                                visited[cn[i]] = depth;
+                                next.append(cn[i]);
+                            }
+                        }
+                    }
+                    frontier.transfer(next);
+                    for (label t = 0; t < 2; t++)
+                    {
+                        if (found[t] < 0 && visited[targets[t]] >= 0)
+                        {
+                            found[t] = visited[targets[t]];
+                        }
+                    }
+                }
+                Info << "D4_DEBUG_JACCON BFS from cell1000: dist(1203)="
+                     << found[0] << " dist(1084)=" << found[1] << endl;
+            }
+
+            // D4 P3: dump the full jacCon_ sparsity (CSR, int32) and the mesh
+            // cell-neighbour CSR so python can sweep smooth FD nonzeros
+            // against the pattern and measure missing-edge hop distances.
+            {
+                MatAssemblyBegin(jacCon_, MAT_FINAL_ASSEMBLY);
+                MatAssemblyEnd(jacCon_, MAT_FINAL_ASSEMBLY);
+
+                PetscInt r0, r1;
+                MatGetOwnershipRange(jacCon_, &r0, &r1);
+                const PetscInt nRowsLocal = r1 - r0;
+
+                std::ofstream fRows("/tmp/d4_dbg/jaccon_rows.bin",
+                    std::ios::binary | std::ios::trunc);
+                std::ofstream fCols("/tmp/d4_dbg/jaccon_cols.bin",
+                    std::ios::binary | std::ios::trunc);
+                const int nR = label(nRowsLocal);
+                fRows.write(reinterpret_cast<const char*>(&nR), sizeof(int));
+                for (PetscInt i = r0; i < r1; i++)
+                {
+                    PetscInt nC;
+                    const PetscInt* cP;
+                    const PetscScalar* vP;
+                    MatGetRow(jacCon_, i, &nC, &cP, &vP);
+                    const int ni = label(nC);
+                    fRows.write(reinterpret_cast<const char*>(&ni),
+                        sizeof(int));
+                    fCols.write(reinterpret_cast<const char*>(cP),
+                        sizeof(int) * label(nC));
+                    MatRestoreRow(jacCon_, i, &nC, &cP, &vP);
+                }
+                fRows.close();
+                fCols.close();
+                Info << "D4_DEBUG_JACCON dumped jaccon CSR nRows="
+                     << nRowsLocal << endl;
+
+                // mesh cell-neighbour CSR (symmetric, from cellFaces/faceCells)
+                std::ofstream fNo("/tmp/d4_dbg/cellnei_off.bin",
+                    std::ios::binary | std::ios::trunc);
+                std::ofstream fNi("/tmp/d4_dbg/cellnei_ind.bin",
+                    std::ios::binary | std::ios::trunc);
+                const label nc = mesh_.nCells();
+                const int ncc = label(nc);
+                fNo.write(reinterpret_cast<const char*>(&ncc), sizeof(int));
+                for (label c = 0; c < nc; c++)
+                {
+                    const labelList& cn = mesh_.cellCells()[c];
+                    const int ni = label(cn.size());
+                    fNo.write(reinterpret_cast<const char*>(&ni),
+                        sizeof(int));
+                    forAll(cn, i)
+                    {
+                        const int v = label(cn[i]);
+                        fNi.write(reinterpret_cast<const char*>(&v),
+                            sizeof(int));
+                    }
+                }
+                fNo.close();
+                fNi.close();
+                Info << "D4_DEBUG_JACCON dumped cellnei CSR nCells="
+                     << nc << endl;
+            }
+        }
+    }
 }
 
 void DAJacCon::addStateConnections(
@@ -405,7 +653,9 @@ void DAJacCon::addStateConnections(
     */
 
     // check if the input parameters are valid
-    if (connectedLevelLocal > 3 or connectedLevelLocal < 0)
+    // D4 P3: extended from 3 to 5 connectivity levels so residuals can declare
+    // deep (hops 4-5) state connections, e.g., the nut(U) chain in dynamicKEqn
+    if (connectedLevelLocal > 5 or connectedLevelLocal < 0)
     {
         FatalErrorIn("connectedLevelLocal not valid") << abort(FatalError);
     }
@@ -425,6 +675,8 @@ void DAJacCon::addStateConnections(
     labelList val1 = {1};
     labelList vals2 = {1, 1};
     labelList vals3 = {1, 1, 1};
+    labelList vals4 = {1, 1, 1, 1};
+    labelList vals5 = {1, 1, 1, 1, 1};
 
     label interProcLevel = connectedStatesInterProc.size();
 
@@ -512,6 +764,26 @@ void DAJacCon::addStateConnections(
                 connectedStatesInterProc,
                 addFace);
         }
+        else if (interProcLevel == 4)
+        {
+            this->addBoundaryFaceConnections(
+                connections,
+                0,
+                cellI,
+                vals4,
+                connectedStatesInterProc,
+                addFace);
+        }
+        else if (interProcLevel == 5)
+        {
+            this->addBoundaryFaceConnections(
+                connections,
+                0,
+                cellI,
+                vals5,
+                connectedStatesInterProc,
+                addFace);
+        }
         else
         {
             FatalErrorIn("interProcLevel not valid") << abort(FatalError);
@@ -576,6 +848,16 @@ void DAJacCon::addStateConnections(
                     0,
                     localCell,
                     vals3,
+                    connectedStatesInterProc,
+                    addFace);
+            }
+            else if (interProcLevel == 4)
+            {
+                this->addBoundaryFaceConnections(
+                    connections,
+                    0,
+                    localCell,
+                    vals4,
                     connectedStatesInterProc,
                     addFace);
             }
@@ -654,6 +936,135 @@ void DAJacCon::addStateConnections(
                 else
                 {
                     FatalErrorIn("interProcLevel not valid") << abort(FatalError);
+                }
+            }
+        }
+    }
+    else if (connectedLevelLocal == 4)
+    {
+        // D4 P3: deep U connectivity (nut(U) chain), mirrors the level-3
+        // structure with one extra nesting level: states/faces at depth 4
+        forAll(mesh_.cellCells()[cellI], cellJ)
+        {
+            label localCell = mesh_.cellCells()[cellI][cellJ];
+            forAll(mesh_.cellCells()[localCell], cellK)
+            {
+                label localCell2 = mesh_.cellCells()[localCell][cellK];
+                forAll(mesh_.cellCells()[localCell2], cellL)
+                {
+                    label localCell3 = mesh_.cellCells()[localCell2][cellL];
+
+                    // add connectedStatesLocal for level4
+                    forAll(connectedStatesLocal, idxI)
+                    {
+                        word stateName = connectedStatesLocal[idxI];
+                        this->addConMatNeighbourCells(connections, 0, localCell3, stateName, 1.0);
+                    }
+
+                    // add faces for level4
+                    if (addFace)
+                    {
+                        forAll(mesh_.cellCells()[localCell3], cellM)
+                        {
+                            label localCellM = mesh_.cellCells()[localCell3][cellM];
+                            forAll(stateInfo_["surfaceScalarStates"], idxI)
+                            {
+                                word stateName = stateInfo_["surfaceScalarStates"][idxI];
+                                this->addConMatCellFaces(connections, 0, localCellM, stateName, 1.0);
+                            }
+                        }
+                    }
+
+                    // add inter-proc connecitivty for level4
+                    if (interProcLevel == 0)
+                    {
+                        // pass, not adding anything
+                    }
+                    else if (interProcLevel == 1)
+                    {
+                        this->addBoundaryFaceConnections(
+                            connections,
+                            0,
+                            localCell3,
+                            val1,
+                            connectedStatesInterProc,
+                            addFace);
+                    }
+                    else if (interProcLevel == 2)
+                    {
+                        this->addBoundaryFaceConnections(
+                            connections,
+                            0,
+                            localCell3,
+                            vals2,
+                            connectedStatesInterProc,
+                            addFace);
+                    }
+                    else
+                    {
+                        FatalErrorIn("interProcLevel not valid") << abort(FatalError);
+                    }
+                }
+            }
+        }
+    }
+    else if (connectedLevelLocal == 5)
+    {
+        // D4 P3: deep U connectivity (nut(U) chain), states/faces at depth 5
+        forAll(mesh_.cellCells()[cellI], cellJ)
+        {
+            label localCell = mesh_.cellCells()[cellI][cellJ];
+            forAll(mesh_.cellCells()[localCell], cellK)
+            {
+                label localCell2 = mesh_.cellCells()[localCell][cellK];
+                forAll(mesh_.cellCells()[localCell2], cellL)
+                {
+                    label localCell3 = mesh_.cellCells()[localCell2][cellL];
+                    forAll(mesh_.cellCells()[localCell3], cellM)
+                    {
+                        label localCell4 = mesh_.cellCells()[localCell3][cellM];
+
+                        // add connectedStatesLocal for level5
+                        forAll(connectedStatesLocal, idxI)
+                        {
+                            word stateName = connectedStatesLocal[idxI];
+                            this->addConMatNeighbourCells(connections, 0, localCell4, stateName, 1.0);
+                        }
+
+                        // add faces for level5
+                        if (addFace)
+                        {
+                            forAll(mesh_.cellCells()[localCell4], cellN)
+                            {
+                                label localCellN = mesh_.cellCells()[localCell4][cellN];
+                                forAll(stateInfo_["surfaceScalarStates"], idxI)
+                                {
+                                    word stateName = stateInfo_["surfaceScalarStates"][idxI];
+                                    this->addConMatCellFaces(connections, 0, localCellN, stateName, 1.0);
+                                }
+                            }
+                        }
+
+                        // add inter-proc connecitivty for level5
+                        if (interProcLevel == 0)
+                        {
+                            // pass, not adding anything
+                        }
+                        else if (interProcLevel == 1)
+                        {
+                            this->addBoundaryFaceConnections(
+                                connections,
+                                0,
+                                localCell4,
+                                val1,
+                                connectedStatesInterProc,
+                                addFace);
+                        }
+                        else
+                        {
+                            FatalErrorIn("interProcLevel not valid") << abort(FatalError);
+                        }
+                    }
                 }
             }
         }
@@ -861,7 +1272,7 @@ void DAJacCon::setupStateBoundaryCon(Mat* stateBoundaryCon)
     // loop over the patches and set the boundary connnectivity
     // Add connectivity in reverse so that the nearer stencils take priority
 
-    // NOTE: we need to start with level 3, then to 2, then to 1, and flush the matrix
+    // NOTE: we need to start with the deepest level (now 5), then down to 1, and flush the matrix
     // for each level before going to another level This is necessary because
     // we need to make sure a proper INSERT_VALUE behavior in MatSetValues
     // i.e., we found that if you use INSERT_VALUE to insert different values (e.g., 1, 2, and 3)
@@ -871,6 +1282,115 @@ void DAJacCon::setupStateBoundaryCon(Mat* stateBoundaryCon)
     // only happens after Petsc-3.8.4
 
     const polyBoundaryMesh& patches = mesh_.boundaryMesh();
+
+    // D4 P3: levels 5 and 4 (deep U connectivity of the nut(U) chain)
+    // level 5 con: walk to depth 3 from the boundary cell idxN, add its
+    // neighbours (depth 4 from idxN = level 5 counting idxN as level 1)
+    forAll(patches, patchI)
+    {
+        const polyPatch& pp = patches[patchI];
+        const UList<label>& pFaceCells = pp.faceCells();
+        label faceIStart = pp.start();
+        if (pp.coupled())
+        {
+            forAll(pp, faceI)
+            {
+                label bFaceI = faceIStart - daIndex_.nLocalInternalFaces;
+                faceIStart++;
+                label gRow = neiBFaceGlobalCompact_[bFaceI];
+                label idxN = pFaceCells[faceI];
+
+                forAll(mesh_.cellCells()[idxN], cellI)
+                {
+                    label localCell = mesh_.cellCells()[idxN][cellI];
+                    forAll(mesh_.cellCells()[localCell], cellJ)
+                    {
+                        label localCell2 = mesh_.cellCells()[localCell][cellJ];
+                        forAll(mesh_.cellCells()[localCell2], cellK)
+                        {
+                            label localCell3 = mesh_.cellCells()[localCell2][cellK];
+                            forAll(daIndex_.adjStateNames, idxI)
+                            {
+                                word stateName = daIndex_.adjStateNames[idxI];
+                                if (daIndex_.adjStateType[stateName] != "surfaceScalarState")
+                                {
+                                    this->addConMatNeighbourCells(
+                                        *stateBoundaryCon,
+                                        gRow,
+                                        localCell3,
+                                        stateName,
+                                        5.0);
+                                    this->addConMatNeighbourCells(
+                                        stateBoundaryConTmp,
+                                        gRow,
+                                        localCell3,
+                                        stateName,
+                                        5.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // NOTE: need to flush the value before assigning the next level
+    MatAssemblyBegin(*stateBoundaryCon, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(*stateBoundaryCon, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyBegin(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+
+    // level 4 con: walk to depth 2 from idxN, add its neighbours (depth 3 = level 4)
+    forAll(patches, patchI)
+    {
+        const polyPatch& pp = patches[patchI];
+        const UList<label>& pFaceCells = pp.faceCells();
+        label faceIStart = pp.start();
+        if (pp.coupled())
+        {
+            forAll(pp, faceI)
+            {
+                label bFaceI = faceIStart - daIndex_.nLocalInternalFaces;
+                faceIStart++;
+                label gRow = neiBFaceGlobalCompact_[bFaceI];
+                label idxN = pFaceCells[faceI];
+
+                forAll(mesh_.cellCells()[idxN], cellI)
+                {
+                    label localCell = mesh_.cellCells()[idxN][cellI];
+                    forAll(mesh_.cellCells()[localCell], cellJ)
+                    {
+                        label localCell2 = mesh_.cellCells()[localCell][cellJ];
+                        forAll(daIndex_.adjStateNames, idxI)
+                        {
+                            word stateName = daIndex_.adjStateNames[idxI];
+                            if (daIndex_.adjStateType[stateName] != "surfaceScalarState")
+                            {
+                                this->addConMatNeighbourCells(
+                                    *stateBoundaryCon,
+                                    gRow,
+                                    localCell2,
+                                    stateName,
+                                    4.0);
+                                this->addConMatNeighbourCells(
+                                    stateBoundaryConTmp,
+                                    gRow,
+                                    localCell2,
+                                    stateName,
+                                    4.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // NOTE: need to flush the value before assigning the next level
+    MatAssemblyBegin(*stateBoundaryCon, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(*stateBoundaryCon, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyBegin(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+
     // level 3 con
     forAll(patches, patchI)
     {
@@ -1076,6 +1596,101 @@ void DAJacCon::setupStateBoundaryCon(Mat* stateBoundaryCon)
     // Now repeat loop adding boundary connections from other procs using matrix
     // created in the first loop.
     // Add connectivity in reverse so that the nearer stencils take priority
+
+    // D4 P3: mirror passes for levels 5 and 4 (deep U connectivity)
+    // level 5 con
+    forAll(patches, patchI)
+    {
+        const polyPatch& pp = patches[patchI];
+        const UList<label>& pFaceCells = pp.faceCells();
+        label faceIStart = pp.start();
+
+        // check whether this face is coupled (cyclic or processor?)
+        if (pp.coupled())
+        {
+            forAll(pp, faceI)
+            {
+                // get the necessary matrix row
+                label bFaceI = faceIStart - daIndex_.nLocalInternalFaces;
+                faceIStart++;
+                label gRow = neiBFaceGlobalCompact_[bFaceI];
+
+                // Now get the cell that borders this coupled bFace
+                label idxN = pFaceCells[faceI];
+
+                forAll(mesh_.cellCells()[idxN], cellI)
+                {
+                    label localCell = mesh_.cellCells()[idxN][cellI];
+                    forAll(mesh_.cellCells()[localCell], cellJ)
+                    {
+                        label localCell2 = mesh_.cellCells()[localCell][cellJ];
+                        forAll(mesh_.cellCells()[localCell2], cellK)
+                        {
+                            label localCell3 = mesh_.cellCells()[localCell2][cellK];
+                            labelList val1 = {5};
+                            // pass a zero list to add all states
+                            List<List<word>> connectedStates(0);
+                            this->addBoundaryFaceConnections(
+                                stateBoundaryConTmp,
+                                gRow,
+                                localCell3,
+                                val1,
+                                connectedStates,
+                                0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // NOTE: need to flush the value before assigning the next level
+    MatAssemblyBegin(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+
+    // level 4 con
+    forAll(patches, patchI)
+    {
+        const polyPatch& pp = patches[patchI];
+        const UList<label>& pFaceCells = pp.faceCells();
+        label faceIStart = pp.start();
+
+        // check whether this face is coupled (cyclic or processor?)
+        if (pp.coupled())
+        {
+            forAll(pp, faceI)
+            {
+                // get the necessary matrix row
+                label bFaceI = faceIStart - daIndex_.nLocalInternalFaces;
+                faceIStart++;
+                label gRow = neiBFaceGlobalCompact_[bFaceI];
+
+                // Now get the cell that borders this coupled bFace
+                label idxN = pFaceCells[faceI];
+
+                forAll(mesh_.cellCells()[idxN], cellI)
+                {
+                    label localCell = mesh_.cellCells()[idxN][cellI];
+                    forAll(mesh_.cellCells()[localCell], cellJ)
+                    {
+                        label localCell2 = mesh_.cellCells()[localCell][cellJ];
+                        labelList val1 = {4};
+                        // pass a zero list to add all states
+                        List<List<word>> connectedStates(0);
+                        this->addBoundaryFaceConnections(
+                            stateBoundaryConTmp,
+                            gRow,
+                            localCell2,
+                            val1,
+                            connectedStates,
+                            0);
+                    }
+                }
+            }
+        }
+    }
+    // NOTE: need to flush the value before assigning the next level
+    MatAssemblyBegin(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
 
     // level 3 con
     forAll(patches, patchI)
@@ -1285,6 +1900,90 @@ void DAJacCon::combineStateBndCon(
     // only happens after Petsc-3.8.4
 
     const polyBoundaryMesh& patches = mesh_.boundaryMesh();
+
+    // D4 P3: fill-in passes for levels 5 and 4 (deep U connectivity)
+    // level 5 con
+    forAll(patches, patchI)
+    {
+        const polyPatch& pp = patches[patchI];
+        const UList<label>& pFaceCells = pp.faceCells();
+        label faceIStart = pp.start();
+        if (pp.coupled())
+        {
+            forAll(pp, faceI)
+            {
+                label bFaceI = faceIStart - daIndex_.nLocalInternalFaces;
+                faceIStart++;
+                label gRow = neiBFaceGlobalCompact_[bFaceI];
+                label idxN = pFaceCells[faceI];
+
+                forAll(mesh_.cellCells()[idxN], cellI)
+                {
+                    label localCell = mesh_.cellCells()[idxN][cellI];
+                    forAll(mesh_.cellCells()[localCell], cellJ)
+                    {
+                        label localCell2 = mesh_.cellCells()[localCell][cellJ];
+                        forAll(mesh_.cellCells()[localCell2], cellK)
+                        {
+                            label localCell3 = mesh_.cellCells()[localCell2][cellK];
+                            labelList val1 = {5};
+                            // pass a zero list to add all states
+                            List<List<word>> connectedStates(0);
+                            this->addBoundaryFaceConnections(
+                                *stateBoundaryConTmp,
+                                gRow,
+                                localCell3,
+                                val1,
+                                connectedStates,
+                                0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    MatAssemblyBegin(*stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(*stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+
+    // level 4 con
+    forAll(patches, patchI)
+    {
+        const polyPatch& pp = patches[patchI];
+        const UList<label>& pFaceCells = pp.faceCells();
+        label faceIStart = pp.start();
+        if (pp.coupled())
+        {
+            forAll(pp, faceI)
+            {
+                label bFaceI = faceIStart - daIndex_.nLocalInternalFaces;
+                faceIStart++;
+                label gRow = neiBFaceGlobalCompact_[bFaceI];
+                label idxN = pFaceCells[faceI];
+
+                forAll(mesh_.cellCells()[idxN], cellI)
+                {
+                    label localCell = mesh_.cellCells()[idxN][cellI];
+                    forAll(mesh_.cellCells()[localCell], cellJ)
+                    {
+                        label localCell2 = mesh_.cellCells()[localCell][cellJ];
+                        labelList val1 = {4};
+                        // pass a zero list to add all states
+                        List<List<word>> connectedStates(0);
+                        this->addBoundaryFaceConnections(
+                            *stateBoundaryConTmp,
+                            gRow,
+                            localCell2,
+                            val1,
+                            connectedStates,
+                            0);
+                    }
+                }
+            }
+        }
+    }
+    MatAssemblyBegin(*stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+    MatAssemblyEnd(*stateBoundaryConTmp, MAT_FLUSH_ASSEMBLY);
+
     // level 3 con
     forAll(patches, patchI)
     {
@@ -1886,9 +2585,9 @@ void DAJacCon::addBoundaryFaceConnections(
 label DAJacCon::coloringExists(const word postFix) const
 {
     /*
-    Description: 
+    Description:
         Check whether the coloring file exists
-    
+
     Input:
         postFix: the post fix of the file name, e.g., the original
         name is dFdWColoring_1.bin, then the new name is
@@ -1896,6 +2595,13 @@ label DAJacCon::coloringExists(const word postFix) const
 
     Output:
         return 1 if coloring files exist, otherwise, return 0
+
+    D4 P3 note: the coloring file must be regenerated whenever the
+    residual connectivity (stateResConInfo) changes, e.g., the deep U
+    levels added for the nut(U) chain. Delete dRdWColoring_n.bin (and
+    call runColoring) after changing the connectivity so the colors are
+    recomputed against the new pattern; a stale coloring fails
+    validateColoring and calcdRdWT reads it unconditionally.
     */
 
     Info << "Checking if Coloring file exists.." << endl;

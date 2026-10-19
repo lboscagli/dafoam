@@ -1942,6 +1942,231 @@ locked on a documented PASS — now attainable.
 Case-construction trap recorded in the T6b addendum above (T8-base
 vIn=0 moment BCs) applies to any future PBE-active case cloning.
 
+### Dual-growth observation and NILSS contingency record (2026-10-14)
+
+Resumed G5-v2 reverse sweep (chunks 3–10, procedure per
+`RestartOpenCOde_MiMo_session_14Oct2026.md` §4). Partial reverse
+derivatives grow **×~250 per 10 backward steps**:
+dJ/dα(10/100)=6.771904004215163e-04, (20/100)=1.6545554033774723e-01,
+(30/100)=4.086430408876582e+01, (40/100)=1.0770795913047154e+04
+(per-step gain ≈1.74, dual e-folding ≈23 μs). If growth persists to
+step 1 the projected full-window value is ≈1e18 vs FD 1.18e-2 — a
+primary D-c miss of ~20 orders, i.e. rule-named FAIL territory. R6
+still judges the completed sweep under the unchanged pre-registered
+rules (TOL_G5=1e-4 primary, 1e-3 secondary, literal D3 SNR, rule-named
+only); no gate-script or tolerance changes are permitted because of
+this observation.
+
+**Diagnosis (binding for follow-on work)**: this is NOT poor Krylov
+convergence — per-step solves run its=2–4, trueRel 1e-13…1e-15 on the
+existing `adjEqnSolMethod=Krylov pc=asm scale=rowcol rtol=1e-12`
+configuration (row-1 remedies, scaling/preconditioning, are already in
+place and exhausted). The growth is in the dual state itself:
+reverse-march linearized amplification (wave/BC adjoint behavior)
+plus amplification of the documented ADR-vs-double primal path
+mismatch (rel 8.7e-7 above). The FD set remains 6-digit step-size
+consistent ⇒ the nonlinear α→J map is smooth; resolved-flow chaos is
+NOT established, so shadowing is a contingency, not a default.
+
+**Contingency — shadowing methods (recorded options; NOT implemented;
+no LSS/NILSS/NILSAS support claim)**: if the conventional reverse
+adjoint remains unusable for statistically-stationary time-averaged
+sensitivities after the R6 verdict, the recorded fallbacks are
+**tangent NILSS** and its adjoint counterpart **NILSAS**
+(non-intrusive least-squares adjoint shadowing), per the separate
+research sequence `dacontrailfoam_shadowing_prompt_sequence.md` (new
+branch, e.g. `feature/contrailfoam-shadowing-design`; Python-only v1 —
+no C++ until the interface-audit gate; fixed Δt, no adaptive stepping;
+PBE off; single control `alphaJet`; objective volume-mean T with
+**dt-weighted** averaging). Shared staged gates, in order:
+(1) deterministic segment-boundary replay; (2) short-window (≤15-step)
+product-vs-**same-build central FD** on the ADR path (inhomogeneous
+tangent for NILSS, inhomogeneous adjoint for NILSAS; cross-build
+AD-vs-double-FD comparisons are uninterpretable beyond ~15 steps at
+the measured gain — the 8.7e-7 primal mismatch amplifies past
+TOL_G5); (3) M-homogeneous basis + segment QR with kill criterion
+**M ≈ 0 unstable dimensions ⇒ abandon shadowing** — short-window
+conventional AD suffices in that case; (4) two-segment
+proof-of-concept vs FD before any horizon extension. The cheap
+experiment that gates both formulations (Stage A above): short-window
+(≤15-step) conventional AD-vs-FD from the existing
+`g5_lz08_rev.ckpt.npz` checkpoint — expected to verify the
+linearization and relegate the long-window failure to dual
+amplification. Stationary-regime use additionally requires the
+deferred `dt-weighted timeOp` and restart-recompute-from-t0 items.
+PBE-on derivatives and coupling-ON adjoints remain UNSUPPORTED
+(unchanged).
+
+**NILSAS specifically (endorsed DAFoam-native variant)**: NILSAS
+propagates n homogeneous adjoint solutions + k inhomogeneous
+(objective) adjoints per segment backward, with the same segment QR
+and least-squares w(s) boundedness correction; sensitivities for all
+m controls come from per-step dR/dα dot products. Cost scaling:
+NILSAS ~ (n+k) solves per segment, independent of m; tangent
+NILSS ~ (n+m), independent of k. For the current prototype (m=1,
+k=1) the scaling is identical; NILSAS becomes decisively cheaper only
+in the many-control design end-state. DAFoam-specific argument: the
+per-step reverse machinery NILSAS needs (dRdWT formation, reverse
+Krylov with `pc=asm scale=rowcol`, chunked checkpointing, objective
+VJP) is exactly what the G5-v2 sweep validated at machine precision,
+whereas the forward-product interface for tangents is not yet
+audited; the dominant per-step cost (dRdWT formation, ~4.4 min/step)
+is shared across all right-hand solves at that step, so the n
+homogeneous adjoints add only Krylov solves (2–4 its each). The
+G5-v2 sweep is precisely the n=0, no-shadowing member of the NILSAS
+family — one inhomogeneous adjoint, zero homogeneous companions, no
+boundary correction — which is why the dual accumulates window-long;
+a completed 10-chunk explosion (rule-named R6 FAIL) does NOT
+disqualify NILSAS — it is the failure mode NILSAS is designed to
+correct — conditional on the Stage-A product gate passing. Measured
+within-segment gain (~1.74/step) constrains segment length to ≤20–30
+steps (within-segment amplification ≤1e8, safe in double precision).
+Binding order: R6 verdict → Stage-A short-window adjoint-vs-FD (if
+this FAILs, no shadowing formulation is credible until the
+linearization is fixed; the explosion itself proves amplifying
+directions exist, so the M≈0 kill path cannot trigger on this case
+and n is expected small — acoustic/convective directions) →
+unstable-dimension diagnostic → NILSAS or tangent NILSS PoC. The
+offline algebra module must be written formulation-agnostically
+(shared segment QR bookkeeping, parameterized least-squares
+assembly) so neither choice is baked in; tangent NILSS remains the
+cross-check and the fallback if the reverse products show defects at
+Stage A.
+
+**Early termination and gate status (2026-10-14, later same day;
+user-directed)**: with the partial trajectory at 60/100 already
+deviating ~1.6e15 in relative terms from FD and each remaining
+backward chunk contributing the largest-magnitude terms (the dual is
+largest at the earliest steps), the user directed early termination
+rather than ~3.5 h of compute refining a projection already certain.
+Chunk loop killed after chunk 6; chunk 7 (start n=40) terminated
+(force-kill; no CPU). Complete partial trajectory
+(`logs/g5_lz08/g5_rev_krylov.log`; ckpt
+`/workspace/logs/g5_lz08_rev.ckpt.npz` at n_next=40, retained):
+dJ/dα(10/100)=6.771904004215163e-04, (20/100)=1.6545554033774723e-01,
+(30/100)=4.086430408876582e+01, (40/100)=1.0770795913047154e+04,
+(50/100)=2.7949919362700307e+06, (60/100)=−1.8562977612582672e+13
+(sign flip at chunk 6; magnitude jump ×~6.6e6 vs the earlier ×~250
+per-chunk trend). FD reference: 1.18085e-02/1.18084e-02/1.18084e-02
+at h=0.005/0.01/0.02. Canonical R6 was then invoked exactly per the
+resume procedure (handover §4) and **could not mint a verdict**: the
+gate exited `FileNotFoundError:
+'/workspace/logs/g5_lz08/g4_adf.log'` (`d4_g5_analysis.py:91` — the
+v1-era ADF primal log is loaded for G7/R bookkeeping and was never
+produced in the v2 campaign), i.e. BEFORE the `--ad-rev`
+completion-line check at `d4_g5_analysis.py:96-99`, which would
+itself have FATALed since `REV: dJ/dalpha=` is absent from the
+partial log (gate file `/workspace/logs/g5_adr_reverse.txt` correctly
+not written). The gate script was NOT modified (binding rule).
+**G5-v2 recorded as FAILED (early termination; no gate-minted
+verdict obtainable on partial data by design)**: primary D-c
+(|AD−FD|/|FD| ≤ 1e-4 vs h=0.005) is unreachable under any
+empirically supported continuation of the measured growth; no "ADR
+support" claim stands; R7 remains locked; PBE-on/coupling-ON
+derivative scope unchanged (UNSUPPORTED). Per the contingency record
+above, next action is Stage A: the short-window (≤15-step)
+same-build AD-vs-FD experiment.
+
+## Session 2026-10-19 (old-time reconstruction repair — implemented, not yet validated)
+
+**Status words for this section: implemented, built. NOT locally validated.
+No ADR-support claim. G5/G6 remain pending.**
+
+### Root cause (confirmed; binding for follow-on work)
+
+The Stage-A reverse-sweep divergence (sign flip at n=11, blowup by n=7;
+partial trajectory in `logs/g5_lz08/g5_rev_krylov.log`) is NOT chaos, NOT
+an objective artifact, and NOT dead registration of the independent
+old-time states. It is a **missing derived old-time dependency**:
+
+- `calcdRdWOldTPsiAD(oldTimeLevel=1)` registers old-time p, T, U, phi,
+  O2, CO2, H2O as AD inputs, but DAContrailFoam residuals also read
+  derived old-time fields (`rho.oldTime` via fvm::ddt, `he.oldTime`,
+  `psi.oldTime` via fvm::ddt(psi,p), `K.oldTime` via fvc::ddt(rho,K),
+  and reconstructed N2).
+- Those derived old-time storages were never reconstructed from the
+  registered inputs. Their `.oldTime()` is a first-access shift-copy of
+  the *current* field (GeometricField.C storeOldTimes/oldTime allocation),
+  i.e. tape-inactive constants.
+- Measured evidence (probe_stageA, 5593 cells, Euler):
+  - T-group of `(dR/dWold)^T·ones`: **nz = 0/5593** at n=15,12,11,8,7
+    (oldT has no residual pathway — T_old rows identically zero).
+  - old-T finite difference: **exactly 0.0 bitwise**.
+  - Controls: old-p FD = 7.2660408167e+12; current-T FD =
+    3.6485756684e+13 (both nonzero — registration and plumbing work).
+- The zero T-pathway plus stale rho/he/psi/K_old bias the psi-recursion
+  in the reverse march, producing the n=11 flip and subsequent blowup.
+
+`he(p,T)` exists as a multi-line overload at basicThermo.H:393–399;
+heThermo.C:213–258 evaluates it through cellMixture/patchFaceMixture,
+which read the **current** Y fields at call time — hence composition
+must be temporarily mapped to old values during reconstruction.
+
+### Repair design (authorized wholesale; 6-file scope)
+
+Two default no-op virtuals on `DAResidual`
+(`reconstructDerivedOldTimeFields(const label)`,
+`restoreDerivedOldTimeFields()`), overridden only by
+`DAResidualContrailFoam`. Hooked in `DASolver::calcdRdWOldTPsiAD`
+(reconstruct after updateStateBoundaryConditions, before calcResiduals;
+restore after assignStateGradient2Vec, before normalizeGradientVec —
+tape already passive) and `DASolver::getResiduals` (same reconstruct
+placement; restore right after calcResiduals).
+
+DAContrailFoam reconstruction (level==1 only; FatalError otherwise —
+stageA is Euler, level-2 never requested):
+1. snapshot all current Y internal+boundary values;
+2. snapshot pre-reconstruction oldTime contents of rho/he/psi/K/N2;
+3. N2_old = 1 − O2_old − CO2_old − H2O_old, clamp_min(0) (in-place);
+4. map every Y_i current ← Y_i.oldTime() so cellMixture/patchFaceMixture
+   evaluate at the old composition;
+5. he_old = thermo.he(p_old, T_old);
+6. psi_old[i] = mixture.cellMixture(i).psi(p0,T0) (internal + boundary
+   via patchFaceMixture) — no public psi(p,T) field API;
+7. rho_old = p_old * psi_old (mirrors psiThermo::rho);
+8. K_old = 0.5*magSqr(U_old);
+9. restore Y currents bitwise;
+10. after AD gradient extraction, restore the 5 derived oldTime snaps.
+
+`DADynamicKEqn.C:249`: local rho for fvm::ddt(phase_,rho,k_) is now
+copy-constructed from the mesh "rho" when compressible (preserves
+field0Ptr_/oldTime history); the tmp-ctor path (which drops field0Ptr_)
+is kept for incompressible. Value-neutral for no-op-base solvers.
+
+### Changed files (uncommitted; commit only on explicit request)
+
+- `src/adjoint/DAResidual/DAResidual.H` / `.C` — virtuals + no-op defaults
+- `src/adjoint/DAResidual/DAResidualContrailFoam.H` / `.C` — override,
+  mixturePtr_ (dynamic_cast to multiComponentMixture<contrailGasHThermoPhysics>),
+  snapshot structs. NOTE: includes explicit specie/thermo headers rather
+  than thermoPhysicsTypes.H (the latter pulls tabulatedTransport →
+  nonUniformTableThermophysicalFunction.H, which is not on the adjoint
+  Make/options lnInclude path; local typedef matches gasHThermoPhysics
+  exactly).
+- `src/adjoint/DASolver/DASolver.C` — hook call sites
+- `src/adjoint/DAModel/DATurbulenceModel/DADynamicKEqn.C` — rho copy-ctor
+
+Pre-existing uncommitted (NOT part of this repair; measured no-op or
+env probes; kept): DAJacCon.C, DAPartDeriv.C, DAResidual.C
+masterFunction BC-loop, DAStateInfoContrailFoam.C, untracked
+d4_gate_scripts/d4_stageA_adr_primal.py.
+
+### Build
+
+`wmake -j 2` in `src/adjoint` under `D4_AD_MODE=ADR` succeeded
+2026-10-19 15:45; `libDASolverADR.so` linked (12,029,032 bytes).
+
+### Validation still pending (next session = Prompt 2)
+
+G2 parity (must stay bitwise after this rebuild); T1 opsgrp (T-group
+nz>0 at n=15,12,11,8,7); T2 opsfd (oldT FD ≠ 0 and AD-vs-FD ≤ 1e-4;
+oldp/curT controls unchanged); T3 invariance (current + registered
+old-time states bitwise across one calcdRdWOldTPsiAD(1); derived
+oldTimes restored); then T5 short-window sweep. Full commands in
+`RestartOpenCOde_MiMo_session_20Oct2026.md` §3. Probe case
+`/tmp/stage3/probe_stageA` is container-local and unchanged since the
+16 Oct backup `work/backup/probe_stageA_16Oct2026_preVerdict.tar.gz`.
+
 ## Notes
 
 The implementation should stay intentionally narrow and reviewable. The first milestone is not a full DAFoam contrail solver; it is the reduced gas-phase path that matches the validated CASSANDRA no-PBE physics.

@@ -1,5 +1,14 @@
 # Session Handover — 2026-10-06 (end of day): restart here tomorrow
 
+> **SESSION STATE MOVED (2026-10-19, re-issued at close).** Do not restart from
+> this file. The old-time derived-field reconstruction repair (root cause of
+> the ADR reverse-sweep dead T pathway / n=11 sign flip) is **implemented and
+> compiled** (`libDASolverADR.so`, 2026-10-19 15:45) but **not yet validated**
+> (G2/T1/T2/T3 pending). **Restart from
+> `RestartOpenCOde_MiMo_session_20Oct2026.md` §0** and
+> `dacontrailfoam_oldtime_reconstruction_authorization_prompts.md` (Prompt 2
+> next). Everything below this banner is historical, kept for evidence only.
+
 > **SESSION STATE MOVED (2026-10-12, re-issued at close).** Do not restart from
 > this file's §0 block below: it describes a state that has since been superseded
 > (route-B Krylov solves the reverse sweep; checkpoint/resume PASSED bitwise; the

@@ -6,6 +6,7 @@
 \*---------------------------------------------------------------------------*/
 
 #include "DAPartDeriv.H"
+#include <fstream>
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -414,6 +415,72 @@ void DAPartDeriv::calcPartDerivMat(
     PetscScalar rDeltaValue = 0.0;
     assignValueCheckAD(rDeltaValue, rDelta);
 
+    // D4 debug: single-state masterFunction FD probe (serial, probe_stageA)
+    if (getenv("D4_DEBUG_SINGLEFD") != nullptr)
+    {
+        const PetscInt J = 3000; // U@cell1000 comp0
+        const PetscInt I = 23372; // TRes@cell1000 row
+        Vec wNewD;
+        VecDuplicate(wVec, &wNewD);
+        VecCopy(wVec, wNewD);
+        PetscScalar dlt = 0.0;
+        assignValueCheckAD(dlt, delta);
+        PetscScalar* warr;
+        VecGetArray(wNewD, &warr);
+        warr[J] += dlt;
+        VecRestoreArray(wNewD, &warr);
+        Vec resB;
+        VecDuplicate(wVec, &resB);
+        DAResidual& daResidualMut = const_cast<DAResidual&>(daResidual_);
+        daResidualMut.masterFunction(mOptions, xvVec, wNewD, resB);
+        PetscScalar vb = 0.0, vr = 0.0;
+        VecGetValues(resB, 1, &I, &vb);
+        VecGetValues(resVecRef, 1, &I, &vr);
+        Info << "D4_DEBUG_SINGLEFD masterFunction single (resB-ref)[23372]/delta = "
+             << (vb - vr) / delta << endl;
+        VecDestroy(&wNewD);
+        VecDestroy(&resB);
+    }
+
+    // D4 debug: dump masterFunction baseline/perturbed residual vectors so a
+    // python script can diff them value-by-value against DASolver::getResiduals
+    // at the identical state (local arrays; serial probe runs only).
+    if (getenv("D4_DEBUG_VECTDIFF") != nullptr)
+    {
+        auto dumpVec = [](const char* path, Vec v)
+        {
+            const PetscScalar* arr;
+            VecGetArrayRead(v, &arr);
+            PetscInt n = 0;
+            VecGetLocalSize(v, &n);
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(arr),
+                    sizeof(PetscScalar) * label(n));
+            f.close();
+            VecRestoreArrayRead(v, &arr);
+            Info << "D4_DEBUG_VECTDIFF wrote " << path << " n=" << n << endl;
+        };
+        dumpVec("/tmp/d4_dbg/mf_w.vec", wVec);
+        dumpVec("/tmp/d4_dbg/mf_base.vec", resVecRef);
+
+        const PetscInt J = 3000; // U@cell1000 comp0
+        Vec wNewD;
+        VecDuplicate(wVec, &wNewD);
+        VecCopy(wVec, wNewD);
+        PetscScalar dlt = 0.0;
+        assignValueCheckAD(dlt, delta);
+        PetscScalar* warr;
+        VecGetArray(wNewD, &warr);
+        warr[J] += dlt;
+        VecRestoreArray(wNewD, &warr);
+        Vec resB;
+        VecDuplicate(wVec, &resB);
+        daResidual.masterFunction(mOptions, xvVec, wNewD, resB);
+        dumpVec("/tmp/d4_dbg/mf_pert.vec", resB);
+        VecDestroy(&wNewD);
+        VecDestroy(&resB);
+    }
+
     label nColors = daJacCon_.getNJacConColors();
 
     word partDerivName = modelType_;
@@ -455,9 +522,121 @@ void DAPartDeriv::calcPartDerivMat(
         VecAXPY(resVec, -1.0, resVecRef);
         VecScale(resVec, rDeltaValue);
 
+        // D4 debug: colored resVec at the probe row for the probe state's color
+        label d4ProbeHit = 0;
+        if (getenv("D4_DEBUG_SINGLEFD") != nullptr)
+        {
+            const PetscInt J = 3000;
+            const PetscInt I = 23372;
+            const PetscScalar* cArr;
+            VecGetArrayRead(daJacCon_.getJacConColor(), &cArr);
+            PetscScalar cJ = cArr[J];
+            VecRestoreArrayRead(daJacCon_.getJacConColor(), &cArr);
+            if (color == label(cJ))
+            {
+                d4ProbeHit = 1;
+                PetscScalar v = 0.0;
+                VecGetValues(resVec, 1, &I, &v);
+                Info << "D4_DEBUG_SINGLEFD colored resVec[23372]/delta (color "
+                     << color << ") = " << v << endl;
+            }
+        }
+
         // compute the colored coloumn and assign resVec to jacMat
         daJacCon_.calcColoredColumns(color, coloredColumn);
         this->setPartDerivMat(resVec, coloredColumn, transposed, jacMat, jacLowerBound);
+
+        // D4 P3 scatter probe: MUST run after calcColoredColumns. Checks which
+        // rows of the color-loop FD response actually get assigned to state
+        // 3000's column versus dropped (-1) or aliased to another state.
+        if (d4ProbeHit)
+        {
+            const PetscInt J = 3000;
+            const PetscScalar* colArr;
+            VecGetArrayRead(coloredColumn, &colArr);
+            const PetscScalar* cArr;
+            VecGetArrayRead(daJacCon_.getJacConColor(), &cArr);
+            label nStatesInColor = 0;
+            PetscInt IstartC, IendC;
+            VecGetOwnershipRange(daJacCon_.getJacConColor(), &IstartC, &IendC);
+            for (PetscInt j = IstartC; j < IendC; j++)
+            {
+                if (label(cArr[j - IstartC]) == color)
+                {
+                    nStatesInColor++;
+                }
+            }
+            VecRestoreArrayRead(daJacCon_.getJacConColor(), &cArr);
+            Info << "D4_DEBUG_SINGLEFD color " << color
+                 << " nStatesInColor=" << nStatesInColor << endl;
+            const PetscInt probeRows[6] = {3000, 23372, 23456, 23463,
+                                               23386, 45947};
+            for (label pi = 0; pi < 6; pi++)
+            {
+                const PetscInt Ii = probeRows[pi];
+                PetscScalar vr = 0.0;
+                VecGetValues(resVec, 1, &Ii, &vr);
+                Info << "D4_DEBUG_SINGLEFD row " << Ii
+                     << " resVec/delta=" << vr
+                     << " coloredColumn=" << colArr[Ii] << endl;
+            }
+            label tAssigned = 0, tNonzero = 0, tDropped = 0, tAliased = 0;
+            PetscScalar tMaxDropped = 0.0, tMaxAliased = 0.0;
+            for (PetscInt Ii = 22372; Ii < 27965; Ii++)
+            {
+                PetscScalar vr = 0.0;
+                VecGetValues(resVec, 1, &Ii, &vr);
+                if (vr != 0.0)
+                {
+                    tNonzero++;
+                    if (colArr[Ii] == J)
+                    {
+                        tAssigned++;
+                    }
+                    else if (colArr[Ii] < 0)
+                    {
+                        tDropped++;
+                        if (PetscAbsScalar(vr) > tMaxDropped)
+                        {
+                            tMaxDropped = PetscAbsScalar(vr);
+                        }
+                    }
+                    else
+                    {
+                        tAliased++;
+                        if (PetscAbsScalar(vr) > tMaxAliased)
+                        {
+                            tMaxAliased = PetscAbsScalar(vr);
+                        }
+                    }
+                }
+            }
+            Info << "D4_DEBUG_SINGLEFD T-block: resVec nonzero=" << tNonzero
+                 << " assigned-to-3000=" << tAssigned
+                 << " dropped=" << tDropped
+                 << " aliased-to-other=" << tAliased
+                 << " maxDroppedVal=" << tMaxDropped
+                 << " maxAliasedVal=" << tMaxAliased << endl;
+            // k-block rows [45744,50337) and U-block diag check
+            label kAssigned = 0, kNonzero = 0, kDropped = 0, kAliased = 0;
+            for (PetscInt Ii = 45744; Ii < 50337; Ii++)
+            {
+                PetscScalar vr = 0.0;
+                VecGetValues(resVec, 1, &Ii, &vr);
+                if (vr != 0.0)
+                {
+                    kNonzero++;
+                    if (colArr[Ii] == J) kAssigned++;
+                    else if (colArr[Ii] < 0) kDropped++;
+                    else kAliased++;
+                }
+            }
+            Info << "D4_DEBUG_SINGLEFD k-block: resVec nonzero=" << kNonzero
+                 << " assigned-to-3000=" << kAssigned
+                 << " dropped=" << kDropped
+                 << " aliased-to-other=" << kAliased << endl;
+            VecRestoreArrayRead(coloredColumn, &colArr);
+        }
     }
 
     // call masterFunction again to reset the wVec to OpenFOAM field

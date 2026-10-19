@@ -180,11 +180,20 @@ void DAResidual::masterFunction(
     {
         daField_.stateVec2OFField(wVec);
 
-        // now update intermediate states and boundry conditions
-        this->correctBoundaryConditions();
-        this->updateIntermediateVariables();
-        daModel.correctBoundaryConditions();
-        daModel.updateIntermediateVariables();
+        // D4 fix: iterate the BC/intermediate updates maxCorrectBCCalls
+        // times to exactly match DASolver::updateStateBoundaryConditions.
+        // A single pass drops cross-boundary couplings (e.g., a U-state
+        // perturbation must propagate through the 2-pass BC update before
+        // T/k residuals see it), which zeroed dRdWT (TRes,U), (kRes,U),
+        // and (TRes,k) entries in the colored-FD assembly.
+        label nBCCalls = daOption_.getOption<label>("maxCorrectBCCalls");
+        for (label i = 0; i < nBCCalls; i++)
+        {
+            this->correctBoundaryConditions();
+            this->updateIntermediateVariables();
+            daModel.correctBoundaryConditions();
+            daModel.updateIntermediateVariables();
+        }
         // if there are special boundary conditions, apply special treatment
         daField_.specialBCTreatment();
     }

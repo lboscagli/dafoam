@@ -73,6 +73,15 @@ DAStateInfoContrailFoam::DAStateInfoContrailFoam(
         Conservative connectivity for the reduced gas-phase-only contrailFoam model.
         We initialize all gas-phase residuals at level zero against the full set of
         active gas-phase state variables, the turbulence viscosity, and the flux.
+
+        D4 P3: the dynamicKEqn turbulence model recomputes nut = Ck(U,k)*sqrt(k)*delta
+        inside every residual evaluation (DAResidual::masterFunction ->
+        daModel.updateIntermediateVariables -> correctNut). The Ck/Ce filter chains
+        (filter_ + simpleFilter_) give nut a 4-hop U stencil, and residuals that use
+        nuEff/alphat (URes via nuEff, TRes via alphat, kRes via G/Ce/laplacian) carry
+        smooth U derivatives out to 5 hops. Single-state FD sweeps confirmed smooth
+        missing edges at hops 3-5 with magnitudes up to O(100); levels 3-5 with {"U"}
+        restore them. pRes/phiRes/species rows showed no missing smooth edges.
     */
 
     stateResConInfo_.set(
@@ -80,7 +89,10 @@ DAStateInfoContrailFoam::DAStateInfoContrailFoam(
         {
             {"U", "p", "T", "O2", "CO2", "H2O", "nut", "phi"}, // lv0
             {"U", "p", "T", "O2", "CO2", "H2O", "nut"}, // lv1
-            {"U", "p", "T", "O2", "CO2", "H2O"} // lv2
+            {"U", "p", "T", "O2", "CO2", "H2O"}, // lv2
+            {"U"}, // lv3: nut(U) chain
+            {"U"}, // lv4: nut(U) chain
+            {"U"} // lv5: nuEff-at-faces nut(U) chain
         });
 
     stateResConInfo_.set(
@@ -88,7 +100,10 @@ DAStateInfoContrailFoam::DAStateInfoContrailFoam(
         {
             {"U", "p", "T", "O2", "CO2", "H2O", "nut", "phi"}, // lv0
             {"U", "p", "T", "O2", "CO2", "H2O", "nut"}, // lv1
-            {"U", "p", "T", "O2", "CO2", "H2O"} // lv2
+            {"U", "p", "T", "O2", "CO2", "H2O"}, // lv2
+            {"U"}, // lv3: alphat(U) chain
+            {"U"}, // lv4: alphat(U) chain
+            {"U"} // lv5: alphat(U) chain
         });
 
     stateResConInfo_.set(
