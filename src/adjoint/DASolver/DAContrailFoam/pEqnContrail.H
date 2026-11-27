@@ -46,6 +46,11 @@
             fvOptions(psi, p, rho.name())
         );
 
+        if (massCouplingActive_)
+        {
+            pEqn -= vaporSink;
+        }
+
         SolverPerformance<scalar> solverP =
             pEqn.solve(p.select(pimple.finalInnerIter()));
         DAUtility::primalResidualControl(

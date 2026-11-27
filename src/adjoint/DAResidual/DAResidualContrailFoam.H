@@ -22,9 +22,26 @@
 #include "fvOptions.H"
 #include "turbulentFluidThermoModel.H"
 #include "IOMRFZoneListDF.H"
+#include "multiComponentMixture.H"
+#include "specie.H"
+#include "perfectGas.H"
+#include "janafThermo.H"
+#include "thermo.H"
+#include "sensibleEnthalpy.H"
+#include "sutherlandTransport.H"
+#include "Switch.H"
 
 namespace Foam
 {
+
+// Matches thermoPhysicsTypes.H gasHThermoPhysics without pulling in the
+// tabulatedTransport header chain (needs a lnInclude path we do not add).
+typedef sutherlandTransport<
+    species::thermo<
+        janafThermo<perfectGas<specie>>,
+        sensibleEnthalpy
+    >
+> contrailGasHThermoPhysics;
 
 class DAResidualContrailFoam
     : public DAResidual
@@ -57,6 +74,14 @@ protected:
     // Aerosol moment states (6 per mode) and their residual fields
     wordList momentNames_;
     PtrList<volScalarField> momentRes_;
+
+    // Time-lagged PBE coupling sources and their controlDict switches. The
+    // sources are restored via unsteadyAdjoint.additionalOldTime and are
+    // consumed only when the matching switch is true.
+    Switch massCouplingActive_;
+    Switch heatCouplingActive_;
+    const volScalarField& vaporSink_;
+    const volScalarField& latentSource_;
 
     // Actual OpenFOAM multicomponent thermodynamic model and composition.
     psiReactionThermo& thermo_;
@@ -91,6 +116,40 @@ protected:
     label inertIndex_;
     dimensionedScalar Sc_;
 
+    // Typed multiComponentMixture view of composition_ for per-mixture
+    // equation-of-state evaluations at reconstructed old times.
+    typedef multiComponentMixture<contrailGasHThermoPhysics> reactionMixtureType;
+    reactionMixtureType* mixturePtr_;
+
+    // Snapshot of one derived field's oldTime storage (internal + boundary).
+    struct oldTimeSnap
+    {
+        scalarField internal;
+        List<scalarField> boundary;
+    };
+
+    // Snapshot of one field's current storage (internal + boundary).
+    struct fieldSnap
+    {
+        scalarField internal;
+        List<scalarField> boundary;
+    };
+
+    // Snapshots taken by reconstructDerivedOldTimeFields and consumed by
+    // restoreDerivedOldTimeFields.
+    oldTimeSnap rhoOldSnap_;
+    oldTimeSnap heOldSnap_;
+    oldTimeSnap psiOldSnap_;
+    oldTimeSnap KOldSnap_;
+    oldTimeSnap inertOldSnap_;
+    List<fieldSnap> YCurrentSnaps_;
+    bool reconstructActive_;
+
+    oldTimeSnap takeOldTimeSnapshot(const volScalarField& field) const;
+    void putBackOldTimeSnapshot(
+        volScalarField& field,
+        const oldTimeSnap& snap) const;
+
 public:
     TypeName("DAContrailFoam");
 
@@ -124,6 +183,10 @@ public:
     virtual void correctBoundaryConditions();
 
     virtual void calcPCMatWithFvMatrix(Mat PCMat);
+
+    virtual void reconstructDerivedOldTimeFields(const label oldTimeLevel);
+
+    virtual void restoreDerivedOldTimeFields();
 };
 
 } // End namespace Foam

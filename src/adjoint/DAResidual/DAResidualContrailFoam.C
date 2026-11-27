@@ -7,6 +7,11 @@
 
 #include "DAResidualContrailFoam.H"
 
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <string>
+
 namespace Foam
 {
 
@@ -39,6 +44,15 @@ DAResidualContrailFoam::DAResidualContrailFoam(
       setResidualClassMemberScalar(
           H2O,
           dimensionSet(1, -3, -1, 0, 0, 0, 0)),
+      massCouplingActive_(
+          mesh_.time().controlDict().lookupOrDefault<Switch>(
+              "massCouplingActive", false)),
+      heatCouplingActive_(
+          mesh_.time().controlDict().lookupOrDefault<Switch>(
+              "heatCouplingActive", false)),
+      vaporSink_(mesh_.thisDb().lookupObject<volScalarField>("vaporSink")),
+      latentSource_(
+          mesh_.thisDb().lookupObject<volScalarField>("latentSource")),
       thermo_(const_cast<psiReactionThermo&>(
           mesh_.thisDb().lookupObject<psiReactionThermo>(
               "thermophysicalProperties"))),
@@ -66,7 +80,10 @@ DAResidualContrailFoam::DAResidualContrailFoam(
       pimple_(const_cast<fvMesh&>(mesh)),
       inertSpecie_(thermo_.get<word>("inertSpecie")),
       inertIndex_(composition_.species().find(inertSpecie_)),
-      Sc_("Sc", dimless, 0.7)
+      Sc_("Sc", dimless, 0.7),
+      mixturePtr_(
+          dynamic_cast<reactionMixtureType*>(&composition_)),
+      reconstructActive_(false)
 {
     if (inertIndex_ < 0)
     {
@@ -74,6 +91,49 @@ DAResidualContrailFoam::DAResidualContrailFoam(
             << "Inert species " << inertSpecie_
             << " was not found in the multicomponent mixture."
             << exit(FatalError);
+    }
+
+    if (!mixturePtr_)
+    {
+        FatalErrorInFunction
+            << "composition_ is not a multiComponentMixture<gasHThermoPhysics>."
+            << exit(FatalError);
+    }
+
+    if (massCouplingActive_ || heatCouplingActive_)
+    {
+        const wordList additionalOldTime = daOption_.getAllOptions()
+            .subDict("unsteadyAdjoint")
+            .lookupOrDefault<wordList>("additionalOldTime", wordList{"None"});
+        bool hasVaporSink = false;
+        bool hasLatentSource = false;
+        forAll(additionalOldTime, idxI)
+        {
+            if (additionalOldTime[idxI] == "vaporSink")
+            {
+                hasVaporSink = true;
+            }
+            if (additionalOldTime[idxI] == "latentSource")
+            {
+                hasLatentSource = true;
+            }
+        }
+        if (massCouplingActive_ && !hasVaporSink)
+        {
+            FatalErrorInFunction
+                << "massCouplingActive is true but vaporSink is missing from "
+                << "unsteadyAdjoint.additionalOldTime: residuals would "
+                << "silently evaluate against zero sources."
+                << exit(FatalError);
+        }
+        if (heatCouplingActive_ && !hasLatentSource)
+        {
+            FatalErrorInFunction
+                << "heatCouplingActive is true but latentSource is missing "
+                << "from unsteadyAdjoint.additionalOldTime: residuals would "
+                << "silently evaluate against zero sources."
+                << exit(FatalError);
+        }
     }
 
     // Initialise fvOptions before it is used by later residual updates.
@@ -99,8 +159,7 @@ DAResidualContrailFoam::DAResidualContrailFoam(
                 momentNames_.append(mState);
 
                 const dimensionSet mResDims =
-                    rho_.dimensions()
-                  * mesh_.thisDb().lookupObject<volScalarField>(mState).dimensions()
+                    mesh_.thisDb().lookupObject<volScalarField>(mState).dimensions()
                   / dimTime;
 
                 momentRes_.append
@@ -307,59 +366,81 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
           )
     );
     fvScalarMatrix& H2OEqn = tH2OEqn.ref();
+    if (massCouplingActive_)
+    {
+        H2OEqn -= vaporSink_.oldTime();
+    }
     H2OEqn.relax(1.0);
     fvOptions_.constrain(H2OEqn);
     H2ORes_ = H2OEqn & H2O_;
     normalizeResiduals(H2ORes);
 
-    forAll(momentNames_, mi)
+    // CASSANDRA solveTransportStep.H (volumetric moment transport, commit
+    // 7fe4752): ddt(Y) + div(phiGasVol, Y) - laplacian(Dmoment, Y)
+    // == fvOptions(Y), with phiGasVol = phi/interpolate(rhoSafe) and
+    // Dmoment = muEff/(rhoSafe*Sc). Must mirror momentTransportContrail.H.
+    if (momentNames_.size() > 0)
     {
-        const word& mStateName = momentNames_[mi];
-        volScalarField& mState = const_cast<volScalarField&>(
-            mesh_.thisDb().lookupObject<volScalarField>(mStateName));
-
-        tmp<fvScalarMatrix> tMEqn
+        const dimensionedScalar rhoFloorM
         (
-            isPC
-            ? tmp<fvScalarMatrix>
-              (
-                  new fvScalarMatrix
-                  (
-                      fvm::ddt(rho_, mState)
-                    + fvm::div(phi_, mState, "div(pc)")
-                    - fvm::laplacian(turbulence_.muEff()/Sc_, mState)
-                   ==
-                      fvOptions_(rho_, mState)
-                  )
-              )
-            : tmp<fvScalarMatrix>
-              (
-                  new fvScalarMatrix
-                  (
-                      fvm::ddt(rho_, mState)
-                    + fvm::div(phi_, mState)
-                    - fvm::laplacian(turbulence_.muEff()/Sc_, mState)
-                   ==
-                      fvOptions_(rho_, mState)
-                  )
-              )
+            "rhoFloor",
+            rho_.dimensions(),
+            1.0e-12
         );
-        fvScalarMatrix& MEqn = tMEqn.ref();
-        MEqn.relax(1.0);
-        fvOptions_.constrain(MEqn);
-        momentRes_[mi] = MEqn & mState;
+        const volScalarField rhoSafeM(max(rho_, rhoFloorM));
+        const surfaceScalarField phiGasVolM(phi_/fvc::interpolate(rhoSafeM));
+        const volScalarField DmomentM(turbulence_.muEff()/(rhoSafeM*Sc_));
 
-        if (!daOption_.getOption<wordList>("normalizeResiduals").found(
-                mStateName + "Res"))
+        forAll(momentNames_, mi)
         {
-            forAll(momentRes_[mi], cellI)
+            const word& mStateName = momentNames_[mi];
+            volScalarField& mState = const_cast<volScalarField&>(
+                mesh_.thisDb().lookupObject<volScalarField>(mStateName));
+
+            tmp<fvScalarMatrix> tMEqn
+            (
+                isPC
+                ? tmp<fvScalarMatrix>
+                  (
+                      new fvScalarMatrix
+                      (
+                          fvm::ddt(mState)
+                        + fvm::div(phiGasVolM, mState, "div(pc)")
+                        - fvm::laplacian(DmomentM, mState)
+                       ==
+                          fvOptions_(mState)
+                      )
+                  )
+                : tmp<fvScalarMatrix>
+                  (
+                      new fvScalarMatrix
+                      (
+                          fvm::ddt(mState)
+                        + fvm::div(phiGasVolM, mState, "div(phi,Y)")
+                        - fvm::laplacian(DmomentM, mState)
+                       ==
+                          fvOptions_(mState)
+                      )
+                  )
+            );
+            fvScalarMatrix& MEqn = tMEqn.ref();
+            MEqn.relax(1.0);
+            fvOptions_.constrain(MEqn);
+            momentRes_[mi] = MEqn & mState;
+
+            if (!daOption_.getOption<wordList>("normalizeResiduals").found(
+                    mStateName + "Res"))
             {
-                momentRes_[mi][cellI] *= mesh_.V()[cellI];
+                forAll(momentRes_[mi], cellI)
+                {
+                    momentRes_[mi][cellI] *= mesh_.V()[cellI];
+                }
             }
         }
     }
 
-    // CASSANDRA hEqn_aero.H with PBE heat coupling disabled.
+    // CASSANDRA hEqn_aero.H with the PBE heat source switch-gated
+    // (heatCouplingActive) and read from the restored lagged field.
     K_ = 0.5*magSqr(U_);
     dpdt_ = fvc::ddt(p_);
 
@@ -407,6 +488,11 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
     );
     fvScalarMatrix& hEqn = thEqn.ref();
 
+    if (heatCouplingActive_)
+    {
+        hEqn += latentSource_.oldTime();
+    }
+
     if (MRF_.active())
     {
         // For now, omit this term; DAResidualTurboFoam also does not add an MRF term in the energy residual.
@@ -447,11 +533,91 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
         fvOptions_(psi_, p_, rho_.name())
     );
 
+    if (massCouplingActive_)
+    {
+        pEqn -= vaporSink_.oldTime();
+    }
+
     pRes_ = pEqn & p_;
     normalizeResiduals(pRes);
 
     phiRes_ = phiHbyA + pEqn.flux() - phi_;
     normalizePhiResiduals(phiRes);
+
+    // Env-gated sub-term dump for the D4 P3 jump localization. When
+    // D4_DEBUG_TERMS is set, write per-cell residual sub-terms so a python
+    // probe can compare evaluations at W, W+eps, W-eps and identify which
+    // term carries an eps-independent residual jump.
+    if (getenv("D4_DEBUG_TERMS") != nullptr)
+    {
+        const char* tagC = getenv("D4_DEBUG_TERMS_TAG");
+        const std::string tag(tagC != nullptr ? tagC : "run");
+        const char* cellsC = getenv("D4_DEBUG_TERMS_CELLS");
+
+        DynamicList<label> trackCells;
+        if (cellsC != nullptr)
+        {
+            const std::string s(cellsC);
+            size_t pos = 0;
+            while (pos < s.size())
+            {
+                size_t comma = s.find(',', pos);
+                if (comma == std::string::npos)
+                {
+                    comma = s.size();
+                }
+                trackCells.append(atoi(s.substr(pos, comma - pos).c_str()));
+                pos = comma + 1;
+            }
+        }
+        else
+        {
+            trackCells.append(1000);
+        }
+
+        const volScalarField alphaEffDump(turbulence_.alphaEff());
+        const volVectorField gradPDump(fvc::grad(p_));
+        const volScalarField ddtRhoKDump(fvc::ddt(rho_, K_));
+        const volScalarField divPhiKDump(fvc::div(phi_, K_));
+        const Field<scalar> UDiagDump(UEqn.A()());
+        const Field<vector> USrcDump(UEqn.source());
+        const Field<scalar> HDiagDump(hEqn.A()());
+        const Field<scalar> HSrcDump(hEqn.source());
+        const volScalarField& psiDump = thermo_.psi();
+
+        std::ofstream ofs(("/tmp/d4_dbg/terms_" + tag + ".txt").c_str());
+        ofs << std::setprecision(17);
+        forAll(trackCells, i)
+        {
+            const label cellI = trackCells[i];
+            ofs << "cell " << cellI
+                << " URes " << URes_[cellI].x() << " " << URes_[cellI].y()
+                << " " << URes_[cellI].z()
+                << " TRes " << TRes_[cellI]
+                << " U " << U_[cellI].x() << " " << U_[cellI].y() << " "
+                << U_[cellI].z()
+                << " T " << T_[cellI]
+                << " p " << p_[cellI]
+                << " he " << he_[cellI]
+                << " K " << K_[cellI]
+                << " rho " << rho_[cellI]
+                << " psi " << psiDump[cellI]
+                << " dpdt " << dpdt_[cellI]
+                << " UDiag " << UDiagDump[cellI]
+                << " USrc " << USrcDump[cellI].x() << " "
+                << USrcDump[cellI].y() << " " << USrcDump[cellI].z()
+                << " gradP " << gradPDump[cellI].x() << " "
+                << gradPDump[cellI].y() << " " << gradPDump[cellI].z()
+                << " alphaEff " << alphaEffDump[cellI]
+                << " ddtRhoK " << ddtRhoKDump[cellI]
+                << " divPhiK " << divPhiKDump[cellI]
+                << " HDiag " << HDiagDump[cellI]
+                << " HSrc " << HSrcDump[cellI]
+                << " Y_inert " << Y_[inertIndex_][cellI]
+                << "\n";
+        }
+        ofs.close();
+    }
 }
 
 void DAResidualContrailFoam::updateIntermediateVariables()
@@ -555,6 +721,175 @@ void DAResidualContrailFoam::calcPCMatWithFvMatrix(Mat)
     FatalErrorInFunction
         << "DAResidualContrailFoam preconditioner assembly is not implemented yet."
         << exit(FatalError);
+}
+
+DAResidualContrailFoam::oldTimeSnap DAResidualContrailFoam::takeOldTimeSnapshot(
+    const volScalarField& field) const
+{
+    oldTimeSnap snap;
+    const volScalarField& f0 = field.oldTime();
+    snap.internal = scalarField(f0.primitiveField());
+    const auto& fb = f0.boundaryField();
+    snap.boundary.setSize(fb.size());
+    forAll(fb, patchi)
+    {
+        snap.boundary[patchi] = scalarField(fb[patchi]);
+    }
+    return snap;
+}
+
+void DAResidualContrailFoam::putBackOldTimeSnapshot(
+    volScalarField& field,
+    const oldTimeSnap& snap) const
+{
+    volScalarField& f0 = field.oldTime();
+    scalarField& cells = f0.primitiveFieldRef();
+    forAll(cells, cellI)
+    {
+        cells[cellI] = snap.internal[cellI];
+    }
+    auto& fb = f0.boundaryFieldRef();
+    forAll(fb, patchi)
+    {
+        auto& pf = fb[patchi];
+        const scalarField& snapB = snap.boundary[patchi];
+        forAll(pf, facei)
+        {
+            pf[facei] = snapB[facei];
+        }
+    }
+}
+
+void DAResidualContrailFoam::reconstructDerivedOldTimeFields(
+    const label oldTimeLevel)
+{
+    /*
+    Description:
+        Reconstruct the derived (non-registered) old-time fields so that
+        the residual evaluation inside calcdRdWOldTPsiAD/getResiduals sees
+        physically consistent old-time rho/he/psi/K and inert composition.
+        The registered old-time states (p, T, U, phi, O2, CO2, H2O) are the
+        independent inputs; everything else is derived from them here.
+    */
+
+    if (oldTimeLevel != 1)
+    {
+        FatalErrorInFunction
+            << "DAResidualContrailFoam only supports oldTimeLevel = 1, got "
+            << oldTimeLevel << exit(FatalError);
+    }
+
+    // Snapshot every current species field so the temporary mapping below
+    // (which feeds the mixture thermo evaluations) can be undone bitwise.
+    YCurrentSnaps_.setSize(Y_.size());
+    forAll(Y_, i)
+    {
+        YCurrentSnaps_[i].internal = scalarField(Y_[i].primitiveField());
+        const auto& yb = Y_[i].boundaryField();
+        YCurrentSnaps_[i].boundary.setSize(yb.size());
+        forAll(yb, patchi)
+        {
+            YCurrentSnaps_[i].boundary[patchi] = scalarField(yb[patchi]);
+        }
+    }
+
+    // Snapshot the pre-reconstruction old-time storage of the five derived
+    // fields so restoreDerivedOldTimeFields can put them back.
+    rhoOldSnap_ = takeOldTimeSnapshot(rho_);
+    heOldSnap_ = takeOldTimeSnapshot(he_);
+    psiOldSnap_ = takeOldTimeSnapshot(psi_);
+    KOldSnap_ = takeOldTimeSnapshot(K_);
+    inertOldSnap_ = takeOldTimeSnapshot(Y_[inertIndex_]);
+
+    // N2 old-time closure from the independent species, mirroring
+    // updateIntermediateVariables for the current time.
+    Y_[inertIndex_].oldTime() == scalar(1)
+        - O2_.oldTime() - CO2_.oldTime() - H2O_.oldTime();
+    Y_[inertIndex_].oldTime().clamp_min(0);
+
+    // Map every species' current field to its old-time value so
+    // cellMixture/patchFaceMixture evaluate at the old composition.
+    forAll(Y_, i)
+    {
+        Y_[i] == Y_[i].oldTime();
+    }
+
+    // he_old = he(p_old, T_old) evaluated with the old composition.
+    he_.oldTime() == thermo_.he(p_.oldTime(), T_.oldTime());
+
+    // psi_old from the mixture equation of state at (p_old, T_old) with the
+    // old composition (no public psi(p,T) field API; per-mixture only).
+    {
+        volScalarField& psiOld = psi_.oldTime();
+        scalarField& psiCells = psiOld.primitiveFieldRef();
+        const scalarField& p0Cells = p_.oldTime().primitiveField();
+        const scalarField& T0Cells = T_.oldTime().primitiveField();
+        forAll(psiCells, cellI)
+        {
+            psiCells[cellI] = mixturePtr_->cellMixture(cellI).psi(
+                p0Cells[cellI], T0Cells[cellI]);
+        }
+        auto& psiB = psiOld.boundaryFieldRef();
+        const auto& p0B = p_.oldTime().boundaryField();
+        const auto& T0B = T_.oldTime().boundaryField();
+        forAll(psiB, patchi)
+        {
+            auto& pf = psiB[patchi];
+            const auto& p0p = p0B[patchi];
+            const auto& T0p = T0B[patchi];
+            forAll(pf, facei)
+            {
+                pf[facei] = mixturePtr_->patchFaceMixture(patchi, facei).psi(
+                    p0p[facei], T0p[facei]);
+            }
+        }
+    }
+
+    // rho_old = p_old * psi_old (matches psiThermo::rho).
+    rho_.oldTime() == p_.oldTime() * psi_.oldTime();
+
+    // K_old = 0.5 |U_old|^2.
+    K_.oldTime() == 0.5*magSqr(U_.oldTime());
+
+    // Restore the current species fields bitwise.
+    forAll(Y_, i)
+    {
+        scalarField& yCells = Y_[i].primitiveFieldRef();
+        const scalarField& snap = YCurrentSnaps_[i].internal;
+        forAll(yCells, cellI)
+        {
+            yCells[cellI] = snap[cellI];
+        }
+        auto& yb = Y_[i].boundaryFieldRef();
+        const List<scalarField>& ybSnap = YCurrentSnaps_[i].boundary;
+        forAll(yb, patchi)
+        {
+            auto& pf = yb[patchi];
+            const scalarField& sb = ybSnap[patchi];
+            forAll(pf, facei)
+            {
+                pf[facei] = sb[facei];
+            }
+        }
+    }
+
+    reconstructActive_ = true;
+}
+
+void DAResidualContrailFoam::restoreDerivedOldTimeFields()
+{
+    if (!reconstructActive_)
+    {
+        return;
+    }
+
+    putBackOldTimeSnapshot(rho_, rhoOldSnap_);
+    putBackOldTimeSnapshot(he_, heOldSnap_);
+    putBackOldTimeSnapshot(psi_, psiOldSnap_);
+    putBackOldTimeSnapshot(K_, KOldSnap_);
+    putBackOldTimeSnapshot(Y_[inertIndex_], inertOldSnap_);
+
+    reconstructActive_ = false;
 }
 
 } // End namespace Foam
