@@ -9,11 +9,55 @@
 #include "bound.H"
 #include "fvOptions.H"
 
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <string>
+
 namespace Foam
 {
 
 defineTypeNameAndDebug(DADynamicKEqn, 0);
 addToRunTimeSelectionTable(DATurbulenceModel, DADynamicKEqn, dictionary);
+
+// D4_DEBUG_TERMS call counter for the nut/Ck dump (see correctNut below).
+static label d4NutCallNo = 0;
+
+namespace
+{
+// Parse the D4_DEBUG_TERMS_CELLS env list (shared with DAResidualContrailFoam).
+DynamicList<label> d4NutTrackCells()
+{
+    DynamicList<label> trackCells;
+    const char* cellsC = getenv("D4_DEBUG_TERMS_CELLS");
+    if (cellsC != nullptr)
+    {
+        const std::string s(cellsC);
+        size_t pos = 0;
+        while (pos < s.size())
+        {
+            size_t comma = s.find(',', pos);
+            if (comma == std::string::npos)
+            {
+                comma = s.size();
+            }
+            trackCells.append(atoi(s.substr(pos, comma - pos).c_str()));
+            pos = comma + 1;
+        }
+    }
+    else
+    {
+        trackCells.append(1000);
+    }
+    return trackCells;
+}
+
+std::string d4NutTag()
+{
+    const char* tagC = getenv("D4_DEBUG_TERMS_TAG");
+    return std::string(tagC != nullptr ? tagC : "run");
+}
+} // end anonymous namespace
 
 volScalarField DADynamicKEqn::Ck(
     const volSymmTensorField& D,
@@ -34,15 +78,51 @@ volScalarField DADynamicKEqn::Ck(
         )
     );
 
-    const volScalarField CkField
+    const volScalarField num
     (
         simpleFilter_(0.5*(LL && MM))
-       /
-        (
-            simpleFilter_(magSqr(MM))
-          + dimensionedScalar("small", sqr(MM.dimensions()), VSMALL)
-        )
     );
+
+    const volScalarField den
+    (
+        simpleFilter_(magSqr(MM))
+      + dimensionedScalar("small", sqr(MM.dimensions()), VSMALL)
+    );
+
+    const volScalarField CkField(num/den);
+
+    if (getenv("D4_DEBUG_TERMS") != nullptr)
+    {
+        const DynamicList<label> trackCells(d4NutTrackCells());
+        std::ofstream ofs
+        (
+            ("/tmp/d4_dbg/nut_" + d4NutTag() + ".txt").c_str(),
+            std::ios::app
+        );
+        ofs << std::setprecision(17);
+        forAll(trackCells, i)
+        {
+            const label cellI = trackCells[i];
+            ofs << "call " << d4NutCallNo
+                << " cell " << cellI
+                << " num " << num[cellI]
+                << " den " << den[cellI]
+                << " CkField " << CkField[cellI]
+                << " LLxx " << LL[cellI].xx()
+                << " LLyy " << LL[cellI].yy()
+                << " LLzz " << LL[cellI].zz()
+                << " LLxy " << LL[cellI].xy()
+                << " LLxz " << LL[cellI].xz()
+                << " LLyz " << LL[cellI].yz()
+                << " MMxx " << MM[cellI].xx()
+                << " MMyy " << MM[cellI].yy()
+                << " MMzz " << MM[cellI].zz()
+                << " MMxy " << MM[cellI].xy()
+                << " MMxz " << MM[cellI].xz()
+                << " MMyz " << MM[cellI].yz()
+                << "\n";
+        }
+    }
 
     tmp<volScalarField> tfld = 0.5*(mag(CkField) + CkField);
     return tfld();
@@ -82,6 +162,8 @@ void DADynamicKEqn::correctNut(
     const volSymmTensorField& D,
     const volScalarField& KK)
 {
+    d4NutCallNo++;
+
     // Matches OpenFOAM v2506 dynamicKEqn::correctNut().
     nut_ = Ck(D, KK)*sqrt(k_)*delta_;
     nut_.correctBoundaryConditions();
@@ -91,6 +173,59 @@ void DADynamicKEqn::correctNut(
     // DATurbulenceModel::correctAlphat must use the OpenFOAM-compatible LES
     // default Prt = 1.0 when the LES dictionary omits Prt.
     this->correctAlphat();
+
+    if (getenv("D4_DEBUG_TERMS") != nullptr)
+    {
+        const DynamicList<label> trackCells(d4NutTrackCells());
+        std::ofstream ofs
+        (
+            ("/tmp/d4_dbg/nut_" + d4NutTag() + ".txt").c_str(),
+            std::ios::app
+        );
+        ofs << std::setprecision(17);
+
+        if (d4NutCallNo == 1)
+        {
+            // One-time U patch header: type, patchInternal, patch value.
+            forAll(U_.boundaryField(), patchI)
+            {
+                const fvPatchField<vector>& pf = U_.boundaryField()[patchI];
+                ofs << "patch " << patchI
+                    << " name " << pf.patch().name()
+                    << " type " << pf.type()
+                    << " nFaces " << pf.size();
+                if (pf.size() > 0)
+                {
+                    const Field<vector> pI(pf.patchInternalField());
+                    const vector& pV = pf[0];
+                    ofs << " pI " << pI[0].x() << " " << pI[0].y() << " " << pI[0].z()
+                        << " pV " << pV.x() << " " << pV.y() << " " << pV.z();
+                }
+                ofs << "\n";
+            }
+        }
+
+        forAll(trackCells, i)
+        {
+            const label cellI = trackCells[i];
+            ofs << "call " << d4NutCallNo
+                << " cell " << cellI
+                << " Ux " << U_[cellI].x()
+                << " Uy " << U_[cellI].y()
+                << " Uz " << U_[cellI].z()
+                << " KK " << KK[cellI]
+                << " k " << k_[cellI]
+                << " delta " << delta_[cellI]
+                << " Dxx " << D[cellI].xx()
+                << " Dyy " << D[cellI].yy()
+                << " Dzz " << D[cellI].zz()
+                << " Dxy " << D[cellI].xy()
+                << " Dxz " << D[cellI].xz()
+                << " Dyz " << D[cellI].yz()
+                << " nut " << nut_[cellI]
+                << "\n";
+        }
+    }
 }
 
 tmp<fvScalarMatrix> DADynamicKEqn::kSource() const
@@ -203,12 +338,19 @@ void DADynamicKEqn::addModelResidualCon(
         ? word("p")
         : word("p_rgh");
 
+    // D4 P3: nut is recomputed from U inside every residual evaluation
+    // (updateIntermediateVariables -> correctNut -> Ck filter chain), giving
+    // kRes smooth U edges out to 5 hops (G/Ce/laplacian-nuEff). lv3-5 {"U"}
+    // restores the pattern entries confirmed by single-state FD sweeps.
     allCon.set(
         "kRes",
         {
-            {"U", "T", pName, "k", "phi"},
-            {"U", "T", pName, "k"},
-            {"U", "T", pName, "k"}
+            {"U", "T", pName, "k", "phi"}, // lv0
+            {"U", "T", pName, "k"}, // lv1
+            {"U", "T", pName, "k"}, // lv2
+            {"U"}, // lv3: nut(U) chain
+            {"U"}, // lv4: nut(U) chain
+            {"U"} // lv5: nuEff-at-faces nut(U) chain
         }
     );
 }
@@ -239,7 +381,16 @@ void DADynamicKEqn::calcResiduals(const dictionary& options)
         }
     }
 
-    const volScalarField rho(this->rho());
+    // Use the copy constructor for compressible rho so the reconstructed
+    // old-time storage (field0Ptr_) is carried into fvm::ddt(phase_, rho, k_);
+    // the tmp constructor from this->rho() would drop it.
+    const volScalarField rho
+    (
+        turbModelType_ == "compressible"
+     ? volScalarField(
+           mesh_.thisDb().lookupObject<volScalarField>("rho"))
+     : volScalarField(this->rho())
+    );
 
     const volScalarField divU
     (

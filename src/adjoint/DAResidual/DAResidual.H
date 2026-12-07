@@ -135,6 +135,12 @@ public:
     /// calculating the adjoint preconditioner matrix using fvMatrix
     virtual void calcPCMatWithFvMatrix(Mat PCMat);
 
+    /// reconstruct derived old-time fields (default no-op)
+    virtual void reconstructDerivedOldTimeFields(const label oldTimeLevel);
+
+    /// restore derived old-time fields to pre-reconstruction values (default no-op)
+    virtual void restoreDerivedOldTimeFields();
+
     /// virtual function for regIOobject
     bool writeData(Ostream& os) const
     {

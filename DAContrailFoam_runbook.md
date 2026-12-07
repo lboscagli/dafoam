@@ -2067,10 +2067,11 @@ derivative scope unchanged (UNSUPPORTED). Per the contingency record
 above, next action is Stage A: the short-window (≤15-step)
 same-build AD-vs-FD experiment.
 
-## Session 2026-10-19 (old-time reconstruction repair — implemented, not yet validated)
+## Session 2026-10-19 (old-time reconstruction repair — implemented, built)
 
-**Status words for this section: implemented, built. NOT locally validated.
-No ADR-support claim. G5/G6 remain pending.**
+**Status words for this section: implemented, built. Validation results
+(2026-10-20): G2/T1/T2/T3 all PASS locally — see the next section
+"Session 2026-10-20". No ADR-support claim. G5/G6 remain pending.**
 
 ### Root cause (confirmed; binding for follow-on work)
 
@@ -2156,7 +2157,7 @@ d4_gate_scripts/d4_stageA_adr_primal.py.
 `wmake -j 2` in `src/adjoint` under `D4_AD_MODE=ADR` succeeded
 2026-10-19 15:45; `libDASolverADR.so` linked (12,029,032 bytes).
 
-### Validation still pending (next session = Prompt 2)
+### Validation (Prompt 2; completed 2026-10-20 — see next section)
 
 G2 parity (must stay bitwise after this rebuild); T1 opsgrp (T-group
 nz>0 at n=15,12,11,8,7); T2 opsfd (oldT FD ≠ 0 and AD-vs-FD ≤ 1e-4;
@@ -2167,6 +2168,869 @@ oldTimes restored); then T5 short-window sweep. Full commands in
 `/tmp/stage3/probe_stageA` is container-local and unchanged since the
 16 Oct backup `work/backup/probe_stageA_16Oct2026_preVerdict.tar.gz`.
 
+## Session 2026-10-20 — Old-time derived-field reconstruction diagnostic and repair (validation)
+
+**Status words: implemented, built, locally validated (G2/T1/T2/T3).
+No ADR-support claim. G5 not passed (FD side PASS, AD side still blocked
+by the shell-Krylov stall, unchanged by this repair). G6 pending.
+Level-2/BDF2 unsupported. Long-horizon adjoint NOT reclassified as
+stable: T5 short-window sweep stopped early at n=8 with the dual
+amplification signature (2026-10-20, see T5 section); long sweep gated.**
+
+### Pre-fix evidence (2026-10-19; probe_stageA, 5593 cells, Euler, load point step 11)
+
+- T-group of `(dR/dWold)^T·ones`: **nz = 0/5593, l2 = 0** at
+  n = 15, 12, 11, 8, 7 (oldT had no residual pathway).
+- old-T finite difference: **exactly 0.0 bitwise**.
+- Controls (both nonzero — registration/plumbing work): old-p FD =
+  7.2660408167e+12; current-T FD = 3.6485756684e+13.
+
+### Root cause (confirmed; binding)
+
+Derived old-time fields `rho.oldTime`, `he.oldTime`, `psi.oldTime`,
+`K.oldTime` (plus reconstructed `N2.oldTime`) were never reconstructed
+from the registered old-time independent states; their first-access
+`storeOldTimes` shift-copy of the current field made them tape-inactive
+constants, cutting the T pathway and biasing the reverse psi-recursion
+(n=11 sign flip). Full analysis in the 2026-10-19 section above.
+
+### Repair design scope (exact)
+
+Level-1 Euler old-time reconstruction only (FatalError otherwise).
+No `storeOldTime`, `setTime`, `thermo.correct`, driver, tolerance, or
+physics-model change. Two default no-op virtuals on `DAResidual`
+(`reconstructDerivedOldTimeFields`, `restoreDerivedOldTimeFields`),
+overridden by `DAResidualContrailFoam`, hooked in
+`DASolver::getResiduals` and `DASolver::calcdRdWOldTPsiAD`. Y currents
+snapshotted/mapped/restored around `thermo.he(p0,T0)` and per-mixture
+`psi(p0,T0)`; `rho_old = p0*psi_old`; `K_old = 0.5*magSqr(U0)`;
+`N2_old = 1 − O2_old − CO2_old − H2O_old` (clamped). Changed files
+(detail in the 2026-10-19 section): `DAResidual.H/.C`,
+`DAResidualContrailFoam.H/.C`, `DASolver.C`, `DADynamicKEqn.C`.
+Build: `libDASolverADR.so`, 2026-10-19 15:45, 12,029,032 bytes.
+
+### Validation results (2026-10-20; container dafoam-dev; all reruns after the repair rebuild)
+
+| Check | Result | Key numbers | Log |
+|---|---|---|---|
+| G2 orig vs ADR residual parity | PASS | n=950516, norm2=5205369.2529319227, absmax=1400533.6289946034, **max_abs_diff=0, 0/950516** | `work/logs/g2_compare.log` |
+| T1 old-T group flow (opsgrp) | PASS | T-group **nz=5593/5593** at n=15,12,11,8,7 (was 0/5593); n=11 total norm2 **7.7739678158e+06 → 4.0137300672e+10** | `work/logs/stageA/opsgrp_postfix.log` |
+| T2 oldT finite difference (opsfd) | PASS | oldT FD **0.0 → −3.6484981481e+13** | `work/logs/stageA/opsfd_postfix.log` |
+| T2 AD-vs-FD directional (opsdir) | PASS | fd=−3.6484981481e+13, ad=−3.6484944794e+13, **rel err=1.006e-6 ≤ 1e-4**; T-group nz=5593/5593, l2=2.3452012218e+09 | `work/logs/stageA/opsdir_postfix.log` |
+| T2 controls | PASS w/ note | current-T FD unchanged (rel ~1.2e-8); **old-p FD changed 7.2660408167e+12 → 1.8297197191e+13** — expected, because the repair adds rho_old/he_old/psi_old pathways through p_old; recorded as a deviation from the pre-registered "unchanged" wording | `work/logs/stageA/opsfd_postfix.log` |
+| T3 invariance across one calcdRdWOldTPsiAD(1) | PASS | residual recompute bitwise deterministic; state vector bitwise equal after AD call and after recompute; all 7 residual fields (URes,pRes,TRes,O2Res,CO2Res,H2ORes,kRes) bitwise equal on the unhooked path (no reconstruction leak); T-group nz=5593/5593, l2=2.3451553528e+09, norm2=4.0136099913e+10 | `work/logs/stageA/t3_invariance_postfix.log` |
+
+Probe scripts: `work/scripts/d4_p3_opsgrp.py`, `d4_p3_opsfd.py`,
+`d4_p3_opsdir.py` (new), `d4_p3_t3_invariance.py` (new).
+
+### Diagnostic finding (pre-existing, orthogonal to the repair)
+
+The M0→S residual flip seen when `read_states` is issued a second time
+at the same `setTime` index is a **pre-existing `readStateVars`
+first-touch oldTime artifact**, not a repair defect: for fields with no
+pre-allocated oldTime (only `T` among the scalar states in this PISO
+probe), the first level-1 read's assignment is lost — `T_0` keeps the
+creation-time copy of T-current (4190 cells, ΔT ≤ 1.14 K) — while a
+second identical `read_states` loads the disk values correctly
+(`work/scripts/d4_p3_t0bisect.py`, log `work/logs/stageA/t0bisect3.log`).
+Pre-fix runs used the same single-read path (the flip was invisible
+because no second read was compared). AD and FD see identical T_old on
+the production single-read path, so the T1/T2/T3 conclusions hold.
+The repair's reconstruction only *reads* T_old.
+
+### Fix #2 (2026-10-20): readStateVars oldTime pre-materialization — implemented, built, locally validated
+
+Closes the diagnostic above (the only production-path defect found so
+far in this track). Change is confined to
+`work/src/dafoam/src/adjoint/DASolver/DASolver.C::readStateVars`
+(a file-local template helper `preMaterializeOldTime` + six call
+sites); no header, binding, driver, or physics change:
+
+- level 1: call `state.oldTime()` twice before the disk assignment —
+  the first call lazily allocates `field0` if missing (creation-time
+  copy of current) and the second forces the initial `storeOldTimes`
+  shift + `timeIndex_` sync, so the later
+  `updateStateBoundaryConditions() → primitiveFieldRef() → storeOldTimes()`
+  inside the same readStateVars cannot clobber the disk assignment;
+- level 2: same two parent calls plus one `state.oldTime().oldTime()`
+  to materialize `field00`;
+- applied in all five loops (volVectorStates, volScalarStates,
+  modelStates, surfaceScalarStates inside the existing
+  `nOldTimes >= oldTimeLevel` guard, and both type branches of
+  additionalOldTime); level-0 reads unchanged.
+
+Rebuild: `d4_rebuild_dasolver.sh` (orig+ADR+ADF, one tree) SUCCEEDED
+2026-10-20 10:19:09 UTC, log
+`work/logs/d4-rebuild-dasolver-20261020-101003.log`.
+
+Post-fix validation (2026-10-20, all after this rebuild):
+
+| Check | Result | Key numbers | Log |
+|---|---|---|---|
+| V1 single-read disk equality | PASS | L1 `T_0` sum = 1.1634832059594523e+06 (disk; was T-current 1.1634955261911415e+06), L1b `dT0 ndiff=0` (first read already correct, second read bitwise no-op) | `work/logs/stageA/t0bisect_fix.log` |
+| V2 clobber resistance | PASS | `T_0` unchanged through L1b, L2 and `updateStateBoundaryConditions` (`dT0 ndiff=0` each) | `work/logs/stageA/t0bisect_fix.log` |
+| V3 idempotency / flip eliminated | PASS | `A1_vs_A2 ndiff=0`, **`A2_vs_B1 ndiff=0`** (the M0→S flip is gone), `B1_vs_B2 ndiff=0`; A1=B1 total sum 2.8647640937409945e+07 bitwise | `work/logs/stageA/evalflip_fix.log` |
+| G2 regression | PASS | max_abs_diff=0, 0/950516; norm2=5205369.2529319227, absmax=1400533.6289946034 — identical to pre-fix baseline | `work/logs/g2_compare_postfix.log` |
+| T1 regression | PASS | T-group nz=5593/5593 at n=15,12,11,8,7; n=11 norm2=4.0137300672e+10 (unchanged vs pre-fix) | `work/logs/stageA/opsgrp_fix.log` |
+| T2 regression | PASS | oldT fd=−3.6484981481e+13, oldp fd=1.8297197191e+13, curT fd=3.6485756243e+13 (all unchanged); ad=−3.6484944794e+13, rel err=1.005550e-06 ≤ 1e-4 | `work/logs/stageA/opsfd_fix.log`, `opsdir_fix.log` |
+| T3 regression | PASS | det/cur/res bitwise; T-group nz=5593/5593, l2=2.3452012218e+09, norm2=4.0137300672e+10 | `work/logs/stageA/t3_invariance_fix.log` |
+
+Re-baselining notes (honest deltas vs the 2026-10-20 repair table
+above): T3's grd norm2 moves 4.0136099913e+10 → 4.0137300672e+10 and
+T-group l2 moves 2.3451553528e+09 → 2.3452012218e+09 (~2e-5 relative)
+because probe loads now feed disk T_old into the reconstruction instead
+of the T-current shift-copy; post-fix T3 and T1 n=11 now agree
+bitwise-identical (both norm2=4.0137300672e+10, both
+l2=2.3452012218e+09), whereas pre-fix they disagreed slightly —
+cross-probe consistency is a new PASS signal. T2 fd/ad values and G2
+are bitwise unchanged. Side fix: `d4_p3_evalflip.py` dropped `N2_0`
+from its diagnostic dump list (pre-existing script bug — N2 has no
+registered oldTime, and the FOAM FatalError abort bypasses the script's
+try/except; every pre-fix evalflip run died the same way after `K_0`).
+
+### T5 short-window reverse sweep (2026-10-20 — stopped early, user-directed; NOT PASS)
+
+Setup: full 15-step probe_stageA window, reverse driver
+`d4_g5_adr_reverse.py` (unmodified) in `D4_G5_CHUNK=5` sessions with
+checkpoint/resume, `D4_G5_OUT=/workspace/logs/stageA/t5`, route-B
+Krylov (asm/rowcol/rtol=1e-12/truetol=1e-8), post fix #2 build.
+
+- **Session 1 (n=15→11, 8153.7s): CLEAN.** All 5 Krylov solves
+  converged (trueRel ≤ 3.6e-11); per-step dJ_step all one sign,
+  smooth ×1.5–2.2 growth:
+  n=15 +1.4986403061035161e-05, n=14 +3.0306845931550378e-05,
+  n=13 +4.5866081874762982e-05, n=12 +6.1558097416474527e-05,
+  n=11 **+7.7335960191645829e-05** — the pre-repair n=11 sign flip
+  (fullfix2: −9.62e-03, opposite sign) is gone in the actual
+  recursion. Partial dJ/dalpha(5 of 15)=0.00023005338847546886;
+  checkpoint n_next=10 saved (`t5/rev.ckpt.npz`).
+- **Session 2 (resume n=10): instability resumes at n=8.**
+  n=10 +3.1350669858973067e-03 (its=4, trueRel=4.2e-12),
+  n=9 +7.4105986128680081e-03, then
+  n=8 **dRdXTPsi=+1.2152623990426934** — sign reversal vs the
+  n=15…9 pattern **and ×164 magnitude jump** in one step
+  (partial_total flips to −1.2044866800554526). Same dual
+  amplification signature as the pre-fix long-window runs
+  (fullfix2 had exploded terms by n=7: 122.46). User-directed stop
+  after observing n=8; process killed mid n=7 assembly; session-1
+  checkpoint retained. Logs: `work/logs/stageA/t5_rev_s1.log`,
+  `t5_rev_s2.log`, `t5/g5_adr_reverse_partial.txt`.
+
+**Verdict: T5 NOT PASS (stopped; outcome anticipated).** The
+reconstruction repair + fix #2 restored the old-time T pathway and
+removed the n=11 flip in the early reverse steps, but they do NOT
+cure the reverse-recursion dual amplification: at n≈8 the terms grow
+×10² per step and flip sign, reproducing the pre-fix long-window
+failure pattern. Long-horizon adjoint remains NOT reclassified as
+stable; G5 AD-side remains outstanding; no ADR-support claim. The
+growth now occurring with a fully live T pathway is consistent with
+genuine amplifying directions (the documented basis for the
+Stage-A short-window AD-vs-FD experiment and the shadowing
+formulation contingency) rather than with the fixed I/O defects.
+
+### Limitations remaining
+
+- Level-2 / BDF2 old-time reconstruction not implemented (FatalError).
+- Long-horizon adjoint not yet reclassified as stable: T5 stopped at
+  n=8 with the dual-amplification signature (see T5 section above);
+  the long reverse sweep remains gated.
+- G5 remains open (AD-side blocked by the matrix-free shell stall);
+  G6 pending. Do not claim ADR support; do not claim G5 passed.
+
+## Session 2026-10-21 — Six-step protocol Step 1: short fixed-horizon FD anchor (study)
+
+**Status words: study; FD anchor locally validated (h-consistency),
+AD-vs-FD measured. No ADR-support claim. G5/G6 pending; the long-horizon
+adjoint is NOT reclassified (T5 verdict stands). Nothing committed.**
+
+Context: after T5 (NOT PASS, 2026-10-20) the user selected the
+pre-registered six-step adjoint-decision protocol; Step 1 = an FD anchor per
+horizon H plus one truncated reverse run per H **using the same per-step
+weighting**. Protocol text: `DAContrailFoam_adjoint_decision_protocol.md`.
+
+### Method (all new study scripts; no gate/driver/OpenFOAM/tolerance edit)
+
+- `work/scripts/d4_s1_setup_window.py` — builds `probe_stageA_h5` /
+  `probe_stageA_h7` as copies of the base case with `startTime` moved to
+  `t = (15 − H)·δt`, so each FD run advances exactly the last H steps of the
+  base sweep from **frozen disk states** (oldTime levels 0/1/2 verified
+  present: 0.000125/0.0001125/0.0001 for H=5; 0.0001/8.75e-05/7.5e-05 for
+  H=7). Frozen start = the same map the truncated reverse differentiates
+  (its ψ recursion begins with zero incoming adjoint at the window start).
+- Canonical base refresh first: `d4_stageA_adr_primal.py --h 0
+  --reduceIO 0` → `logs/stageA/s1_base.log`, `J = 208.001460138517615`
+  (matches the reverse driver's `J(ADR primal) = 208.00146013851761`);
+  its per-step `meanTOutlet` samples are the fidelity reference.
+- **Weighting identity (verified, not assumed):** the time-op window end
+  index is the *absolute* final index (`listFinalIndex =
+  primalFinalTimeIndex_ − 1`) with `iStart = 0`, so a window run's
+  `getTimeOpFuncVal` is already `(1/15)·Σ(window samples)` — identical to
+  `getdFScaling = 0.0666667 = 1/15` used at every reverse step. Check:
+  `J0 × 15 = 1040.0119070126871` vs `Σ X_window = 1040.0119070126873`.
+  ⇒ no rescaling is applied anywhere; FD and AD are compared as printed.
+- FD leg: 9-run h-sweep `h ∈ {0, ±0.0025, ±0.005, ±0.01, ±0.02}` per H via
+  `d4_stageA_adr_primal.py` (unmodified), driver
+  `work/scripts/d4_s1_run_fd.sh`, SHA1Digest deleted before each run,
+  sequential (≤2 jobs rule).
+- AD leg: `D4_G5_STEPS=H` on the base case, fresh
+  `D4_G5_OUT=logs/stageA/s1_h{5,7}`. **H=5 reuses T5 session 1**
+  (user decision 2026-10-21): that run *is* the 5-step truncated sweep
+  (fresh start at n=15, CHUNK stopped after n=11, REFRESH=1 per-step
+  assembly, `dFScaling=1/15`); its n=15 term was bitwise reproduced by
+  today's H=7 run. **H=7 executed today** → `logs/stageA/s1_rev_h7.log`,
+  `s1_h7/g5_adr_reverse_partial.txt`.
+- Analysis: `work/scripts/d4_s1_analysis.py` (25% rule on consecutive h,
+  reference FD = h=0.005 central per D-c pre-registration, both tolerances
+  printed, trajectory fidelity window-vs-base).
+
+### Results
+
+FD central differences (uniform taper, weight 1/15 per step):
+
+| H | fd h=0.0025 | **fd h=0.005** | fd h=0.01 | fd h=0.02 | 25% rule |
+|---|---|---|---|---|---|
+| 5 | 1.3170603381240653e-04 | **1.3170437256349032e-04** | 1.3170457293654181e-04 | 1.3170533570416865e-04 | PASS (max rel 1.26e-05) |
+| 7 | 2.9129453196219401e-04 | **2.9128943594969314e-04** | 2.9126475808993746e-04 | 2.9526836264892609e-04 | PASS (max rel 1.375e-02) |
+
+H-wise Step-1 acceptance:
+
+| H | FD h-consistency (25% rule) | FD truth (h=0.005) | AD (truncated, 1/15) | \|AD−FD\|/\|FD\| | 1e-4 | 1e-3 (D-c) |
+|---|---|---|---|---|---|---|
+| 5 | **PASS** | 1.3170437256349032e-04 | 2.3005338847546886e-04 (T5 s1) | **7.467407e-01** | FAIL | FAIL |
+| 7 | **PASS** | 2.9128943594969314e-04 | 1.0758752333293823e-02 (s1_h7) | **3.593492e+01** | FAIL | FAIL |
+
+Supporting checks: trajectory fidelity window h=0 vs base on the same
+absolute steps `max|dX| = 2.118e-04`, `max rel = 1.018e-06` (both H);
+all 18 FD runs `primalFail=0`; weighting check
+`J0×15 = 1456.0150476361898` vs `Σ X_window = 1456.0150476361896` (H=7).
+AD-side repeatability: the H=7 run reproduced T5 session 1 **bitwise**
+through n=11 (`partial_total = 2.3005338847546886e-04` at n=11, per-step
+`dJ_step` identical at n=15,14,13,12,11; `dFdX_s = 0` everywhere).
+
+### Verdict (final, Step 1)
+
+- **FD anchor PASS at both horizons** (25% rule holds; h-consistency
+  1e-5–1e-6 at H=5, ≤1.4% at H=7; all FD derivatives positive and
+  well-scaled: `1.317e-04 → 2.913e-04` from H=5 to H=7).
+- **AD-vs-FD FAIL at both horizons**, and the failure *grows* with the
+  horizon: `|AD−FD|/|FD| = 7.47e-01 (H=5)` → `3.59e+01 (H=7)` — i.e. the
+  truncated reverse over-predicts by 1.75× at H=5 and 36.9× at H=7.
+- Root-cause signature visible in the H=7 term series: the window terms
+  `dJ_step` are `1.499e-05, 3.031e-05, 4.587e-05, 6.156e-05, 7.734e-05`
+  (n=15→11, growth ~1.5×/step, benign) then jump **×21 to `3.130e-03`
+  at n=10** and ×2.4 to `7.398e-03` at n=9`. The dual amplification
+  therefore begins *inside* the nominally clean window (n=10, i.e. at
+  t = 1.125e-04 going backwards), not only beyond it as assumed from T5 —
+  even the H=5 AD value is already 75% high.
+- Both pre-registered Step-1 gates (FD h-consistency, `|AD−FD| ≤ 1e-4`;
+  D-c secondary `≤1e-3`) are reported as implemented; the acceptance is
+  **Step 1 = FD anchor established, AD reference NOT established**.
+  Consequence per protocol: Step 5's "two consecutive H" requirement is
+  already unsatisfiable as things stand, so Steps 2 (taper) and 3
+  (Tikhonov/TSVD) must demonstrate a correctable bias, otherwise Step 6
+  (branch A NILSS/NILSAS or branch B frozen-closure mean) triggers.
+- No reclassification of G5, G6 or the long-horizon adjoint follows from
+  this session (T5 verdict stands).
+
+### Artifacts
+
+| path | role |
+|---|---|
+| `work/scripts/d4_s1_{setup_window.py,run_fd.sh,analysis.py}` | new study scripts only |
+| `work/logs/stageA/s1_base.log` | canonical base refresh (reduceIO=0) |
+| `work/logs/stageA/s1_fd_h{5,7}_<h>.log` | 18 FD runs |
+| `work/logs/stageA/s1_rev_h7.log`, `s1_h7/` | H=7 truncated reverse |
+| `work/logs/stageA/t5/g5_adr_reverse_partial.txt` | H=5 AD (T5 session 1, reused) |
+| container `/tmp/stage3/probe_stageA_h{5,7}` | window cases (container-local) |
+
+### Limitations
+
+- The window restart reproduces the base trajectory only to ~1e-6 relative
+  (objective samples) — a caveat when comparing at 1e-4, though it is three
+  orders below the 7.5e-01 gap measured.
+- Step 1 says nothing about long-horizon stability, G5 or G6; the AD-side
+  gate remains outstanding.
+
+## Session 2026-10-21 (continued) — Step 2: tapered window study at H=7 (study, COMPLETE 2026-10-22)
+
+**Status words: study; Step 2 COMPLETE and verdict recorded 2026-10-22:
+same-sign gate PASS, AD CoV gate FAIL (47.9% > 5%) ⇒ **Step 2 FAIL →
+Step 3** per the pre-registered failure handler (Step 2 not re-run or
+redefined). FD side complete (session 2026-10-21); AD side: uniform +
+hann complete in-session, halfcos killed by the host power-off at close
+and **relaunched from scratch 2026-10-22, bitwise-verified, complete**.
+No ADR-support claim; G5/G6 pending; nothing committed; no
+gate/driver/OpenFOAM/tolerance edit (taper driver = new file, diff-audited:
+75 changed lines, all marked S2; original `d4_g5_adr_reverse.py` byte-identical
+to 15 Oct).**
+
+Pre-registration lives in `DAContrailFoam_adjoint_decision_protocol.md`
+("Step-2 pre-registration" block — formulas pinned by the user via the
+question tool **before** any tapered number existed; gates: AD same sign,
+AD CoV = pop.std/|mean| ≤ 5%; FD CoV = pre-registered control; per-variant
+`|AD−FD|/|FD|` under D-c = informational).
+
+### FD side (complete — computed offline, exact by linearity)
+
+`J_c(±h) = (1/15)·Σ c_i·X_n(±h)` recombines the Step-1 ±h log samples; no
+new primal was run. Script `d4_s2_taper_fd.py`, output
+`logs/stageA/s2_taper_fd_h7.txt`. Uniform cross-check: recomputed vs
+`RUN: J=` agrees to 1.6e-14 in J (4.9e-9 relative in the FD).
+
+| variant | FD (h=0.005) | 25% rule |
+|---|---|---|
+| uniform (c≡1) | 2.9128943737077861e-04 | PASS |
+| hann `[0,.25,.75,1,.75,.25,0]` | 1.2118754497691953e-04 | PASS |
+| halfcos `[0,.0669873,.25,.5,.75,.9330127,1]` | 2.2305756672835741e-04 | PASS |
+
+**FD cross-variant (control, pre-registered):** all positive;
+`CoV = 3.299346e-01` (33%); hann vs uniform differ by 58%. Recorded *before*
+any tapered AD number existed — note the implication: the *truths* are not
+taper-invariant, so a perfect adjoint cannot satisfy a ≤5% cross-variant
+CoV; the AD gate is evaluated as pre-registered and interpreted against this
+control.
+
+### AD side
+
+| variant | AD (truncated, tapered seed, 1/15) | FD (h=0.005) | \|AD−FD\|/\|FD\| | 1e-4 | 1e-3 |
+|---|---|---|---|---|---|
+| uniform (Step-1 reuse) | 1.0758752333293823e-02 | 2.9128943737077861e-04 | 3.593492e+01 | FAIL | FAIL |
+| hann | 2.5195638549802106e-03 | 1.2118754497691953e-04 | 1.979062e+01 | FAIL | FAIL |
+| halfcos | 1.0042496779974576e-02 (relaunched 2026-10-22) | 2.2305756672835741e-04 | 4.402200e+01 | FAIL | FAIL |
+
+Hann term series (`logs/stageA/s2_rev_hann.log`): n=15 term 0 (c=0, exact),
+then `3.75e-06, 1.51e-05, 3.04e-05, 4.21e-05` (n=14→11, partial 9.13e-05),
+then **×8.4 → `8.24e-04` cumulative at n=10** and `2.52e-03` at n=9.
+⇒ tapering the window-start seed does **not** stop the amplification:
+`ψ₉` inherits the amplified `ψ₁₀`, and `(dR/dα)ᵀψ₉` counts in full.
+
+### Incident (recorded for the audit trail)
+
+First hann attempt (launched 13:04) **died at step 15**: Hann `c=0` at the
+sweep-start step ⇒ Krylov RHS identically zero ⇒ `reason=3 its=0
+trueRel=inf`. Fix applied **only to the new study driver**
+(`d4_s2_adr_reverse_taper.py`): exact `ψ=0` guard when `‖b‖₂ = 0` (skip
+assemble+solve, print `REV: S2 zero RHS`); `x·1.0 = x` keeps uniform
+bitwise-identical to Step 1. Verified: term n=15 = 0, sweep completed
+8545.6 s. Original driver never modified; `diff -u` audit saved in-session.
+
+### Session 2026-10-22 — halfcos relaunch, analysis, Step-2 verdict
+
+**halfcos relaunch (kill verified first).** On session start the killed
+run was confirmed dead exactly as expected: `grep` for
+`REV: (PARTIAL dJ|SWEEP_DONE|DONE|FAIL|adjointFail)` on
+`s2_rev_halfcos.log` → no match; `s2_halfcos/g5_adr_reverse_partial.txt`
+absent; the preserved killed log
+(`s2_rev_halfcos_partial_killed_at1742.log`, last state `REV: dRdWT:
+1400 of 2302` mid step 13) remains the audit record of the partial
+attempt. Relaunched from scratch with the verbatim §4 command
+(prep: SHA1Digest delete; launch: `D4_AD_MODE=ADR D4_S2_TAPER=halfcos
+D4_G5_STEPS=7 D4_G5_OUT=logs/stageA/s2_halfcos`, log `s2_rev_halfcos.log`
+truncated by `>`).
+
+**Bitwise repeatability gate (checked before letting it run out).** The
+first three `dJ_step` terms and the step-13 cumulative matched the killed
+run bitwise: `n=15 1.4986403061035161e-05`, `n=14 2.9302331758188485e-05`,
+`n=13 4.1090376162714985e-05`, `partial_total(13) =
+8.5379110981938629e-05`. Taper coefficients printed at start match the
+pre-registered halfcos formula exactly (`n=9..15 → 0, 0.0669873, 0.25, 0.5,
+0.75, 0.933013, 1`).
+
+**Completion.** `REV: SWEEP_DONE elapsed=8909.6s`, `REV: PARTIAL
+dJ/dalpha(7 of 15 steps)=0.010042496779974576`, `REV: DONE`; no
+`adjointFail` in the log; result file `s2_halfcos/g5_adr_reverse_partial.txt`
+carries `taper=halfcos`, `taperH=7`. Full term series
+(`s2_rev_halfcos.log`): `1.499e-05, 2.930e-05, 4.109e-05, 4.919e-05,
+5.350e-05` (n=15→11) then **×54.7 → `2.921e-03` at n=10** and ×2.37 →
+`6.934e-03` at n=9 — the same in-window dual-amplification signature as
+uniform (×54.7 here vs ×21 uniform, ×8.4 hann).
+
+**Analysis (pre-registered command, saved).** `d4_s2_analysis.py --h 7`
+against the three result files → `work/logs/stageA/s2_analysis_h7.txt`:
+
+| variant | FD (h=0.005) | 25% | AD | \|AD−FD\|/\|FD\| | 1e-4 | 1e-3 |
+|---|---|---|---|---|---|---|
+| uniform | 2.9128943737077861e-04 | PASS | 1.0758752333293823e-02 | 3.593492e+01 | FAIL | FAIL |
+| hann | 1.2118754497691953e-04 | PASS | 2.5195638549802106e-03 | 1.979062e+01 | FAIL | FAIL |
+| halfcos | 2.2305756672835741e-04 | PASS | 1.0042496779974576e-02 | 4.402200e+01 | FAIL | FAIL |
+
+Cross-variant: FD same-sign True, **FD control CoV = 3.299346e-01 (33%)**
+(recorded 2026-10-21 before any AD taper number); AD same-sign True,
+**AD CoV = 4.793989e-01 (47.9%)** (mean `7.7736043227495362e-03`, pop.std
+`3.727e-03`).
+
+### Verdict (final, Step 2)
+
+- **Gate 1 (AD same sign across uniform/hann/halfcos): PASS** (all three
+  positive).
+- **Gate 2 (AD CoV = pop.std/|mean| ≤ 5%): FAIL — 47.9%.**
+- ⇒ **Step 2 = FAIL → Step 3 (Tikhonov/TSVD at fixed H=7)** per the
+  pre-registered failure handler; Step 2 is not re-run or redefined.
+- Informational (per-variant D-c, printed together, never a bare PASS):
+  all three variants FAIL `1e-4` primary and `1e-3` secondary, with
+  `|AD−FD|/|FD| = 35.9× / 19.8× / 44.0×` — the taper changes the AD value
+  by up to 10.7× (uniform→hann) but neither removes the amplification nor
+  tracks the taper-dependent FD truth (FD control CoV 33% shows the truths
+  themselves are not taper-invariant — interpretation caveat pinned before
+  any AD taper number existed).
+- Step-3 pre-registration (operator, norm, truncation rule, run set, gate,
+  pinned FD truth, failure handler) written **before any Step-3 number
+  exists** in `DAContrailFoam_adjoint_decision_protocol.md`,
+  "Step-3 pre-registration".
+
+### Artifacts
+
+| path | role |
+|---|---|
+| `work/scripts/d4_s2_taper_fd.py` | offline tapered FD (new) |
+| `work/scripts/d4_s2_adr_reverse_taper.py` | taper reverse driver (NEW file = copy + S2 blocks; `D4_S2_TAPER=uniform\|hann\|halfcos`) |
+| `work/scripts/d4_s2_analysis.py` | Step-2 gate analysis |
+| `work/logs/stageA/s2_taper_fd_h7.txt` | FD table + FD control CoV |
+| `work/logs/stageA/s2_analysis_h7.txt` | Step-2 verdict output (2026-10-22) |
+| `work/logs/stageA/s2_rev_hann.log`, `s2_hann/g5_adr_reverse_partial.txt` | hann AD complete |
+| `work/logs/stageA/s2_rev_halfcos.log`, `s2_halfcos/g5_adr_reverse_partial.txt` | halfcos AD complete (2026-10-22 relaunch) |
+| `work/logs/stageA/s2_rev_halfcos_partial_killed_at1742.log` | preserved killed partial attempt (audit) |
+| container `/tmp/stage3/probe_stageA` | base case (untouched by Step 2) |
+
+**Next actions: done — Step 3 executed 2026-10-22 (see next section).**
+
+## Session 2026-10-22 (Step 3) — Krylov-TSVD threshold study: grid aborted, gate NOT EVALUATED, user decision → Step 4 (study)
+
+### Method (new files only; `d4_g5_adr_reverse.py` / `d4_s2_*` / gates / OpenFOAM untouched)
+- `work/scripts/d4_s3_tsvd_reverse.py` = S2 taper driver + S3 blocks (all
+  marked `S3:`; audit diff vs S2: `work/logs/stageA/s3_vs_s2.diff`,
+  185 lines / 6 hunks). Pinned: `D4_S3_TAU ∈ {1e-2,1e-4,1e-6,1e-8}`
+  enforced at import (SystemExit); `solve_tsvd()` = two-pass MGS Arnoldi
+  (m=1000, deflation `‖w‖<1e-12·‖rhs‖`), SVD of projected Hessenberg, keep
+  `σ>τ·σ₁` strict, `ψ=Dc·V·y`; trueRel informational, fail always 0
+  (pinned); result file gains `tau=`, `method=tsvd_krylov`, `m=1000`.
+  Mid-session: `REV: S3DIAG n= g_keep_frac= sigma_pct= smin=` diagnostics
+  added (print-only; probe regression bitwise-identical).
+- `work/scripts/d4_s3_tsvd_selftest.py`: **12/12 PASS**
+  (`work/logs/stageA/s3_selftest.txt`). Gap: all test matrices deflated at
+  k≈n, so the full-m=1000 path was untested — found after the live
+  failure; covered later by the offline probe instead.
+- `work/scripts/d4_s3_analysis.py`: engagement read-out (works from
+  partial/ABORTED logs, no fabricated dJ) + spread gate requiring all 4 τ.
+
+### Offline probe evidence (no AD cost)
+- n=2500 cond 2.4: driver TSVD ≡ GMRES at 4.2e-15; independent core copy
+  ≡ driver bitwise → full-m=1000 path is correct.
+- E4 (n=2500, cond 1e5): GMRES(preconditioned) 5.5e-12 in 2 its vs
+  TSVD τ=1e-6 `trueRel=9.9e-07` (unpreconditioned under-solve);
+  τ=1e-2 → kept=862, `trueRel=0.79`, `g_keep_frac=0.62`.
+
+### Runs (fresh OUT dirs, SHA1Digest deleted, one reverse job; INIT each: `primalFail=0`, `J=208.00146013851761` bitwise, uniform c_i=1.0)
+| τ | outcome | key numbers (REV lines in `s3_rev_tau1em*.log`) |
+|---|---|---|
+| 1e-2 | **ABORTED** after n=14 (user directive: garbage) | n=15,14: `trueRel=1.000e+00`, `sigma_kept=934/1000` (Amendment-A **ENGAGED**), `dJ_step=−4.36e-17 / −2.13e-16` (roundoff) |
+| 1e-4 | **ABORTED** after n=15 (user directive) | `trueRel=1.000e+00`, `sigma_kept=991/1000`, `dJ_step=−1.7136809498217586e-11` vs S1 baseline `+1.4986403061035161e-05` |
+| 1e-6 | **CLOSED** at n=15 (user decision) | no truncation (`kept=1000/1000`, `smin=9.899e+01 > τ·σ₁`), `trueRel=2.160e+01`, `dJ_step=+3.2031985154005655e-07` = **2.1% of baseline** |
+| 1e-8 | NOT RUN | would duplicate 1e-6 (threshold 0.315 < smin ⇒ identical solve) |
+
+### Root cause (evidence-backed; no code defect)
+Live `κ(Ĥ)=3.153345e+07/9.899e+01≈3.2e5`. The pre-registered Arnoldi is
+**unpreconditioned** (v₁=rhs/‖rhs‖, no PC) while every successful solve of
+this system (S2 GMRES: 7 its, `trueRel=3.638e-11`) used ASM-ILU: at m=1000
+the unpreconditioned Krylov recovers only ~2% of the term
+(`((√κ−1)/(√κ+1))^1000≈2.7%`, matching the 2.1%), and the non-normal live
+spectrum (σ₁=3.15e7, b-mass below σ≈3153) makes τ≤1e-4 truncation annihilate
+ψ entirely.
+
+### Verdict (Step 3, recorded 2026-10-22)
+**GATE NOT EVALUATED (neither PASS nor FAIL)** — partial grid (2 aborted +
+1 partial + 1 not run); no dJ fabricated. Amendment-A engagement WAS
+satisfied (934/1000 ≤ 0.95·m′), so this is not the INOPERATIVE case; it is
+a user decision point taken explicitly: **record partial → Step 4**
+(alternatives declined: ~7 h backfill for a fore-ordained spread FAIL;
+post-number preconditioned-TSVD amendment). Protocol record:
+`DAContrailFoam_adjoint_decision_protocol.md` §"Step-3 execution record".
+τ-stability: **no evidence either way**.
+
+### Artifacts
+| path | role |
+|---|---|
+| `work/scripts/d4_s3_tsvd_reverse.py` | S3 TSVD driver (NEW) |
+| `work/scripts/d4_s3_tsvd_selftest.py` | 12/12 local validation (NEW) |
+| `work/scripts/d4_s3_analysis.py` | engagement + spread gate (NEW) |
+| `work/logs/stageA/s3_selftest.txt` | selftest output |
+| `work/logs/stageA/s3_vs_s2.diff` | audit diff vs S2 driver |
+| `work/logs/stageA/s3_rev_tau1em2.log` | τ=1e-2 aborted + S3_ABORTED annotation |
+| `work/logs/stageA/s3_rev_tau1em4.log` | τ=1e-4 aborted + annotation |
+| `work/logs/stageA/s3_rev_tau1em6.log` | τ=1e-6 closed at n=15 + S3_CLOSED annotation + S3DIAG |
+| `work/logs/stageA/s3_tau1em{2,4,6}/` | OUT dirs (no result files — runs incomplete by design) |
+
+**Next actions: Step-4 pre-registration FIRST (solver/preconditioner,
+λ/τ/L sets incl. a lag-L definition, cell budget/sequencing, FD H=10,15
+extension) — written before any Step-4 number exists.**
+
+## Session — Step 4 (2026-10-22, protocol doc "Step-4 pre-registration" written before any Step-4 number)
+
+### Design decisions (user, pre-numbers)
+1. **Solver: preconditioned Krylov** — right-PC Arnoldi on `op·M⁻¹`,
+   M = ASM-ILU (the S2 GMRES PC, `ksp.getPC().apply`), m=1000, two-pass
+   MGS, deflation 1e-12·‖rhs‖, ψ=Dc·M⁻¹·(V·y); filters
+   `ls` (t=g/σ), `lam` (t=g·σ/(σ²+λ), λ=λ_rel·σ₁ per step), `tau`
+   (keep σ>τ·σ₁ strict); λ_rel,τ ∈ {1e-2,1e-4,1e-6,1e-8}.
+2. **lag-L = ψ-propagation cap** — omit `−(dRdWOld)ᵀψ_{n+1}` from b_n iff
+   `(15−n) ≥ L`, L ∈ {2,3,7}; L=7 never triggers in the H=7 window.
+3. **Budget: ~36h tier** — 4a FD H=10,15; 4b H=7 core 12 cells
+   (B0 + λ×4 + τ×4 + L×3, uniform); 4c H=7 cross-fill hann/halfcos × λ*;
+   4d H=5 plateau 3 tapers × λ×4 = 12; 4e bitwise repeat of the final
+   reported candidate cell (after Step-5 selection).
+4. **Validity gate**: B0 (H=7 uniform, no reg) must reproduce
+   `1.0758752333293823e-02` rel ≤1e-6 else driver invalid → STOP.
+
+### 4a — FD extension H=10,15 (complete; protocol doc has the full record)
+- `d4_s1_setup_window.py probe_stageA 10` → `probe_stageA_h10` (steps
+  6..15); `d4_s1_run_fd.sh` sweeps, all `primalFail=0`.
+- H=15 window correctly refused by setup (`H outside (0,15)`) — the H=15
+  window *is* the base case; sweep ran on `probe_stageA` directly.
+- **FD₁₀ = 6.5084264804227132e-04 (25% rule PASS)**,
+  **FD₁₅ = 1.5434504348377232e-03 (25% rule PASS)** — all four H anchors
+  now on file (monotone in H: 1.317e-4, 2.913e-4, 6.508e-4, 1.543e-3).
+
+### 4b build — `d4_s4_reg_reverse.py` (NEW; audit clean)
+- Verbatim copy of `d4_s3_tsvd_reverse.py` + S4 blocks only;
+  `diff -u` → `work/logs/stageA/s4_vs_s3.diff` (301 lines, 12 hunks, all
+  mapped: header/env-table/cell-table/solve_reg/L-cap/caller/B0-check/
+  result-writer).
+- Cell table at import: `D4_S4_CELL` ∈ B0 | lam1em{2,4,6,8} |
+  tau1em{2,4,6,8} | L2 | L3 | L7 (refuses others; `D4_S3_TAU` NOT used).
+- Result file extras: `cell=`, `mode=`, `param=`, `lcap=`,
+  `method=krylov_pc_filter`, `m=1000`, `b0_check_rel=`.
+- Built-in B0 gate print: `REV: S4_B0_CHECK dJ= ref= rel= PASS|FAIL`.
+- **Selftest `d4_s4_reg_selftest.py`: 22/22 PASS**
+  (`work/logs/stageA/s4_selftest.txt`) — cell gates; ls≡GMRES (<1e-6,
+  rel=4.2e-13) on well-cond; τ/λ engagement + shrink on κ=1e8;
+  λ→0 ≡ ls (rel=3.0e-16); zero-RHS sentinel 7-tuple; L-cap truth table.
+
+### In-case pre-flight — DONE; B gate PASSED (probe closed at session end)
+- `d4_s4_diag_pc_vs_ksp.py` on `probe_stageA` (real n=15 system, asm-ILU),
+  log `work/logs/stageA/s4_diag_pc.log` (has the abort annotation):
+  | solve | m'/kept | trueRel | scaledRes | dist to GMRES control |
+  |---|---|---|---|---|
+  | A GMRES control (its=7) | — | 3.637614e-11 | — | — |
+  | **B `solve_reg(ls)`** | 1000/1000 | **1.016651e-12** | 2.546521e-15 | **1.492543e-13** |
+  | C `solve_reg(tau,1e-6)` | 1000/1000 (no truncation) | 1.016651e-12 | 2.546521e-15 | 1.492543e-13 |
+  | D `solve_reg(lam,1e-2)` | **not run** (killed at session close; informational) | — | — | — |
+- **B passes the pre-registered B0 predicate** (trueRel ≤1e-6, dist ≤1e-6):
+  the S4 driver's own `solve_reg` reproduces the GMRES control on the real
+  system → B0 cell expected to PASS; no code defect found.
+- Spectrum note (evidence): at n=15 all projected singular values lie in
+  ~[0.78, 1.03]·σ₁ (κ(Ĥ)≈1.3, S4DIAG printed per solve) — the
+  preconditioned projected operator is near-perfectly conditioned at this
+  step, so τ/λ may barely engage here; **per-step S4DIAG spectra inside
+  real cell logs are the authority** (lower-n steps may differ).
+- Probe killed deliberately before D to close the session cleanly
+  (measurement only: no gates, no result files, no checkpoint).
+- **Cost measurement vs the pre-registered budget (decision point next
+  session).** Probe timings: `solve_reg` = **741 s** (B) / 881 s (C) per
+  step for the pinned m=1000 Arnoldi; assembly ≈ 1000 s/step (S2-scale
+  baseline step ≈ 1330 s) ⇒ **S4 step ≈ 2070 s ⇒ 7-step cell ≈ 4 h**
+  (pre-reg `§ Cells` budget row: 4b = ~20 h for 12 cells ≈ 1.7 h/cell;
+  tier ~36–40 h total). If B0's measured elapsed confirms ≈4 h/cell, 4b
+  alone ≈ 48 h and the full 27-cell plan ≈ 100 h ⇒ **STOP and put the
+  options to the user** (A accept the cost; B pre-registration amendment —
+  residual-based early Krylov stop `‖H·t − βe₁‖/β ≤ rtol` ≈ the S2 GMRES
+  rule, m′ recorded per step — needs approval + protocol amendment; C trim
+  cells — changes the pre-registered set, needs approval). Never shrink
+  m=1000 or the cell set silently.
+
+## Session — Step-4b B0 validity cell (2026-10-23) — B0 gate FAIL (launch-config mismatch), STOP
+
+- Container up; probe record verified intact (`s4_diag_pc.log`:
+  `DIAG4 B/C/ABORTED/RECORD` lines present — note the real markers are
+  `DIAG4 B:` with colon — no stale reverse job).
+- B0 launched exactly per restart §5(2):
+  `D4_AD_MODE=ADR D4_S2_TAPER=uniform D4_S4_CELL=B0 D4_G5_STEPS=7` on
+  `/tmp/stage3/probe_stageA_h7` → OUT `logs/stageA/s4_B0_h7_uniform`,
+  log `logs/stageA/s4_rev_B0.log`.
+- **Run completed cleanly** (process exited 0): 7 reverse steps
+  (n=7..1), `kept=1000/1000` at every step, S4DIAG projected spectra
+  κ(Ĥ)≈1.1–2.2 (`sigma_pct` within 0.4–2.2% of σ₁), per-step
+  `trueRel` 3.0e-15…1.4e-07, `SWEEP_DONE elapsed=12825.7s`
+  (**3.56 h**), rss ≈5.4 GiB peak (VM 8 GB, 1 GB swap engaged, no
+  OOM), `J(ADR primal)=97.067669842412656`.
+- **Gate: `REV: S4_B0_CHECK dJ/dalpha=-0.025424359433930642
+  ref=0.010758752333293823 rel=3.363e+00 FAIL(driver invalid)`**
+  (result file `s4_B0_h7_uniform/g5_adr_reverse.txt`,
+  `b0_check_rel=3.363e+00`). Pre-registered failure handler applied:
+  **STOP — study record, no cell results consumed.** No other cell
+  launched; no 4b/4c/4d/Step-5 work started.
+- **Diagnosis (evidence only; no gate, number, or goalpost changed):**
+  the cell ran on the *truncated window case* while the B0 reference
+  and pre-registration pins require the *base case*:
+  - reference `s1_h7/g5_adr_reverse_partial.txt` = `steps=15`,
+    `J=208.00146013851761`, `partial=1`; actual run `steps=7`,
+    `J=97.067669842412656`, `partial=0`;
+  - pre-reg INIT pin "J = 208.00146013851761 **bitwise**" violated;
+  - pre-reg lag-L window "n = 15 down to 15−H+1" (base-case indices);
+  - pre-reg sanity hint expects first term `n=15 ≈
+    +1.4986403061035161e-05`; actual first term `n=7 =
+    -3.102854120213588e-04` (all 7 terms negative);
+  - frozen parent runs (S3) show `REV: case=/tmp/stage3/probe_stageA`
+    and `REV: PARTIAL sweep (D4_G5_STEPS=7, n=15..9)`;
+  - source of the wrong case: restart-file §5(2) launch template and
+    the S4 driver's own docstring launch example both named
+    `probe_stageA_h7`. The in-case pre-flight probe of 2026-10-22 had
+    run on the *base* case (`DIAG4: case=/tmp/stage3/probe_stageA`,
+    J=208.00146013851761) — consistent with the pre-reg, inconsistent
+    with the §5(2) template.
+- Cost also measured (was the §5(4) decision trigger): **3.56 h per
+  7-step cell** ⇒ 4b ≈ 43 h vs pre-reg ~20 h — recorded, but the
+  budget decision stays **pending** until B0 is resolved.
+- ~~Proposed relaunch~~ → **relaunch APPROVED and EXECUTED
+  (2026-10-23, same session):** same env (`D4_S4_CELL=B0`,
+  `D4_S2_TAPER=uniform`, `D4_G5_STEPS=7`) on the base case
+  `/tmp/stage3/probe_stageA`; OUT `s4_B0_base_uniform`, log
+  `s4_rev_B0_base.log`. Launch verified all three config pins
+  immediately: `REV: case=/tmp/stage3/probe_stageA`,
+  `J(ADR primal)=208.00146013851761` **bitwise** (pre-reg INIT pin ✓),
+  `REV: PARTIAL sweep (D4_G5_STEPS=7, n=15..9)` ✓ (identical to frozen
+  S3 runs), `REV: TAPER variant=uniform H=7 … i=n-9: n=9..15 c=1.0` ✓.
+  The failed window-case run stays on disk as the record
+  (`s4_B0_h7_uniform/`, `s4_rev_B0.log`) — no results consumed.
+  Gate re-evaluation pending sweep completion (~3.6 h): expect first
+  term `n=15 ≈ +1.4986403061035161e-05`, then
+  `S4_B0_CHECK` vs 1.0758752333293823e-02 (rel ≤1e-6, unchanged).
+  **Mid-run confirmation (2026-10-23 13:17, step 1/7):** `REV: term
+  n=15 dJ_step=+1.4986403061035238e-05` vs S1 baseline
+  +1.4986403061035161e-05 → rel ≈ 5e-13, positive sign (attempt 1
+  first term was −3.103e-04); `REV: S4 n=15 … kept=1000
+  trueRel=1.017e-12 scaledRes=2.547e-15 sigma1=1.271071e+00` — matches
+  the 2026-10-22 pre-flight leg B (`trueRel=1.016651e-12
+  sigma1=1.271071e+00`); step elapsed 1732.5 s ⇒ sweep end ≈16:11.
+  `s4_rev_B0_base.log` has the confirmed terms);
+  **Session close 2026-10-23 ~14:10: user stops the container —
+  attempt 2 killed mid n=13 (2/7 steps done: n=15, n=14 terms
+  +1.4986403061035238e-05 / +3.0306845931552099e-05 positive,
+  partial_total +4.529324899258734e-05 at 4909 s elapsed). NO
+  checkpoint: `save_ckpt` runs only when `D4_G5_CHUNK>0` (this launch
+  was unlimited) ⇒ `OUT s4_B0_base_uniform/` is empty and
+  `D4_G5_RESUME` is unusable; the partial log
+  `s4_rev_B0_base.log` is preserved as the record (attempt-2
+  evidence: config pins + first-term sanity all verified). Tomorrow =
+  **fresh B0 relaunch (attempt 3)** with the corrected §5(4) template
+  (`CELL=B0`, base case, `STEPS=7`, OUT cleared by template, new log
+  name to avoid clobbering `s4_rev_B0_base.log`). Handover:
+  `RestartOpenCOde_MiMo_session_24Oct2026.md` (sole restart prompt).
+
+## Session — Step-4b B0 attempt 3 GATE PASS + pre-registration amendments B/C (2026-10-28)
+
+- **Attempt-2 post-mortem (expected outcome):** container restarted;
+  `s4_rev_B0_base.log` ended mid `n=13` with no error and no
+  `S4_B0_CHECK` (user-stopped 2026-10-23; no checkpoint; OUT empty);
+  job dead (`ps` → 0). Launch pins + first two terms preserved as the
+  attempt-2 record. Frozen evidence untouched.
+- **B0 attempt 3 — EXECUTED 2026-10-28 ~07:51 (handover §4(1)/(4)
+  template):** base case `/tmp/stage3/probe_stageA`,
+  `D4_AD_MODE=ADR D4_S2_TAPER=uniform D4_S4_CELL=B0 D4_G5_STEPS=7`,
+  OUT `s4_B0_base_uniform` (cleared, was empty), log
+  **`s4_rev_B0_base2.log`** (attempt-1 `s4_rev_B0.log` + attempt-2
+  `s4_rev_B0_base.log` never clobbered), SHA1Digest deleted, no
+  `D4_G5_RESUME`. Pins verified at launch: `J(ADR primal)=208.00146013851761`
+  **bitwise**, `PARTIAL sweep (D4_G5_STEPS=7, n=15..9)`, TAPER uniform
+  n=9..15 c=1.0. All 7 terms matched the S1 baseline (n=15
+  +1.4986403061035238e-05 rel≈5e-13 … n=9 +7.3984616439154187e-03);
+  `SWEEP_DONE elapsed=12955.2s` = 3.60 h.
+- **GATE (quoted in full, D-c discipline):**
+  `REV: S4_B0_CHECK dJ/dalpha=0.01075875235447611 ref=0.010758752333293823
+  rel=1.969e-09 PASS` — rel ≤ 1e-6 vs 1.0758752333293823e-02 ⇒ **the S4
+  driver is valid under the registered configuration.** Result file
+  `s4_B0_base_uniform/g5_adr_reverse_partial.txt` (`cell=B0`,
+  `b0_check_rel=1.969e-09`, `steps=15 partial=1`, `m=1000 mode=ls`).
+- **Budget STOP applied** (measured 3.56/3.60 h/cell ⇒ 4b ≈ 43 h vs
+  pre-reg ~20 h, ~36–40 h tier). Options A/B/C presented with a status
+  brief (FD truths all H; Step-2 CoV record; pre-reg; driver built +
+  selftest 22/22; B0 gate).
+- **Amendments B + C APPROVED by the user (2026-10-28), recorded in
+  full in the protocol doc §"Pre-registration amendment (2026-10-28)":**
+  - **B** residual-based early Krylov stop
+    `‖H·t − βe₁‖/β ≤ 1e-12` inside `solve_reg` (S2 GMRES-style;
+    `m′` per step; fallback full m=1000) — audited-driver edit
+    explicitly approved; selftest rerun → NEW output file; new audit
+    diff file; **amended B0 re-run must re-satisfy the gate rel ≤ 1e-6
+    before any other cell.**
+  - **C** trim: 4b → λ×4 only (drop τ×4, L2, L3, L7); 4c unchanged (2);
+    4d → uniform+hann × λ×4 = 8 (drop halfcos@H=5); 4e unchanged (1).
+    Step-5 taper × λ × two-consecutive-H requirements preserved
+    (≥2 tapers × full λ set at H=5 and H=7). λ* rule, sequencing, D-c
+    gates unchanged. Remaining 15 cells ≈ 45 h pre-B.
+- Next (this session): implement B → selftest rerun → amended B0
+  re-run (gate + m′/speed measurement) → `d4_s4_analysis.py` → trimmed
+  4b λ×4 cells one at a time.
+- **Amendment B implemented (2026-10-28, same session):**
+  `d4_s4_reg_reverse.py` gains `D4_S4_EARLY` (default 1) + the
+  loop-level check on the cell's filtered `scaled_res = ‖H t − βe₁‖/β ≤
+  RTOL` (m′ recorded; `REV: S4EARLY` line; startup banner). Compile
+  clean. Selftest reruns (NEW files): `s4_selftest_earlystop.txt`
+  **22/22 PASS**, `s4_selftest_earlystop_off.txt` **22/22 PASS**.
+- **`d4_s4_analysis.py` BUILT (NEW, mirrors `d4_s3_analysis.py`):**
+  parses result files + `REV: S4/S4EARLY/S4_B0_CHECK` lines; per-cell
+  relErr vs FD truth (FD₇/FD₅) under D-c 1e-4/1e-3 (both printed with
+  the FD-25% note; never a bare PASS); B0 check quoted with ref and
+  threshold; λ* = argmin relErr vs FD₇, ties → smaller λ_rel; NOT RUN /
+  EXCLUDED states never fabricated. Validation snapshot:
+  `logs/stageA/s4_analysis_prelaunch.txt` (B0 attempt-3 relErr=35.93
+  matches Step-1's recorded 3.593492e+01 — expected baseline bias).
+- **Amended B0 re-run — GATE PASS (2026-10-28 16:24):** launched
+  12:24:44 (OUT `s4_B0_base_es_uniform`, log `s4_rev_B0_base3.log`,
+  all pins + banner verified). Early stop engaged on **every** step:
+  `m′ = 7,5,6,4,6,4,4` (n=15..9), scaledRes ≤ 5.3e-13 ≤ rtol 1e-12,
+  trueRel 1.5e-11…4.7e-10; terms match S1 baseline rel ≲ 1e-12.
+  **Gate: `REV: S4_B0_CHECK dJ/dalpha=0.010758752333340225
+  ref=0.010758752333293823 rel=4.313e-12 PASS`** (≤1e-6) ⇒ amended
+  driver valid. `SWEEP_DONE elapsed=14342.4s` includes the user's ~1 h
+  lid-closed docker pause — clean per-cell cost comes from the next
+  cell. (σ₁ ≈ 1.005…1.25 confirms the runbook's near-identity
+  projected-spectrum note: the Krylov solve itself is ~5-dim; all
+  regularization action is in the filter-vs-D-c comparison, which the
+  λ cells now measure.)
+- Next: **trimmed 4b one at a time** — lam1em2 → lam1em4 → lam1em6 →
+  lam1em8 (corrected base-case template, OUT `s4_<CELL>_h7_uniform`,
+  log `s4_rev_<CELL>.log`), then `d4_s4_analysis.py` → D-c table → λ*.
+- **4b cell 1/4 lam1em2 LAUNCHED 16:30** (base case,
+  `D4_S4_CELL=lam1em2 D4_S2_TAPER=uniform D4_G5_STEPS=7`, OUT
+  `s4_lam1em2_h7_uniform`, log `s4_rev_lam1em2.log`; SHA1Digest
+  deleted; pins + early-stop banner verified). **State at session
+  close (2026-10-28 ~17:13): step 1/7 COMPLETE with `m'=1000` and NO
+  `S4EARLY`** — λ_rel=1e-2's filtered floor (`scaledRes=1.255e-02`,
+  `trueRel=1.369e-02`) is far above rtol ⇒ λ cells run full m=1000
+  ≈3.5 h/cell; first term banked: `+1.4798299531324141e-05`
+  (positive, ≈1.25e-02 rel off the ls baseline — expected λ=1e-2
+  perturbation; sanity reference). Remaining 6 steps running when the
+  session closed. No checkpoint
+  (`D4_G5_CHUNK=0`): if the container is stopped, OUT stays empty —
+  relaunch fresh after preserving the partial log (never overwrite
+  evidence). Handover: **`RestartOpenCOde_MiMo_session_30Oct2026.md`
+  (sole restart prompt; renamed from 29Oct, the 24Oct file removed).**
+- **Session close (2026-10-28 ~17:10):** lam1em2 left RUNNING (launched
+  16:30:53, pins verified, first assembly done, first Krylov in
+  progress; docker left up per user). Handover:
+  **`RestartOpenCOde_MiMo_session_30Oct2026.md`** (sole restart
+  prompt, renamed from 29Oct); superseded `RestartOpenCOde_MiMo_session_24Oct2026.md`
+  moved to `work/backup/superseded_28Oct2026/`.
+- **PENDING DOCUMENTATION (user request 2026-10-30 — NOT YET DONE,
+  carry in every handover until completed):** when the Step-4
+  regularization assessment is complete (4b λ×4 → `d4_s4_analysis.py`
+  D-c table + λ* → 4c/4d/4e → Step-5), write it up in
+  `work/src/cassandra/dafoam_env_doc/dafoam_adjoint_derivation_texdir/dafoam_discrete_adjoint.tex`
+  — the §"Regularized Krylov solution of the discrete adjoint" (and
+  wherever else it fits), **including a plot of the relative residuals
+  as a function of λ** (λ_rel ∈ {1e-2,1e-4,1e-6,1e-8}; residual data
+  source: `REV: S4` `scaledRes`/`trueRel` floors + result files
+  `s4_lam1em*_h7_uniform/g5_adr_reverse_partial.txt` via
+  `d4_s4_analysis.py` output — pick the exact per-λ residual quantity
+  from the analysis at write-up time, state its definition in the
+  caption). Figure goes in the .tex (graphics + caption with the D-c
+  semantics; never bare PASS language). **Do not forget: this item is
+  duplicated in `RestartOpenCOde_MiMo_session_30Oct2026.md` §4/§6.**
+
+## Session — Step-4b λ cells lam1em4 + lam1em6 COMPLETED (2026-10-30) — 3 of 4 λ cells done, NO job running at close
+
+- **lam1em4 DONE (4b cell 2/4):** attempt1 (launched 2026-10-29
+  16:19) died mid-sweep when the container stopped at session close —
+  terms n=15..12 banked, killed during the next `dRdWT` assembly;
+  frozen as `s4_rev_lam1em4_attempt1.log`. Relaunched fresh (no
+  `D4_G5_RESUME`, no ckpt) 2026-10-30 07:06:58 → **`REV: DONE`
+  11:12:41, `REV: SWEEP_DONE elapsed=14727.0s` (~4.09 h, clean)**,
+  log `s4_rev_lam1em4.log`, OUT `s4_lam1em4_h7_uniform/`. Result
+  `g5_adr_reverse_partial.txt`: **`dJ/dalpha=0.0033398656400707612`**,
+  identity all correct (`cell=lam1em4 taper=uniform taperH=7
+  steps=15 param=1.0e-04 partial=1`), J bitwise
+  208.00146013851761. **0 `S4EARLY` — full m′=1000 every step**
+  (λ=1e-4 floor `scaledRes≈1.27e-04…1.39e-04` ≫ rtol 1e-12).
+  All 7 terms positive (n=15 `+1.4984498357033034e-05` … n=10
+  `+9.4855212458250324e-04`, n=9 `+2.1615373887958517e-03`).
+- **lam1em6 attempt1 died 2026-10-30 13:02:36** (launched 11:25:05;
+  terms n=15..14 banked, killed during `dRdWT` assembly for n=13) —
+  frozen as `s4_rev_lam1em6_attempt1.log`.
+- **lam1em6 DONE (4b cell 3/4) — governing record:** relaunched
+  2026-10-30 14:11:23 → **`REV: DONE` 18:14:09,
+  `REV: SWEEP_DONE elapsed=14553.6s` (~4.04 h, clean; monitored live
+  this session)**, log `s4_rev_lam1em6.log`, OUT
+  `s4_lam1em6_h7_uniform/`. Pins verified at launch
+  (`J(ADR primal)=208.00146013851761` bitwise, `PARTIAL sweep
+  (D4_G5_STEPS=7, n=15..9)`, early-stop banner). Result
+  `g5_adr_reverse_partial.txt`: **`dJ/dalpha=0.010572114028148318`**,
+  identity all correct (`cell=lam1em6 taper=uniform taperH=7
+  steps=15 param=1.0e-06 partial=1 m=1000`). **0 `S4EARLY` — full
+  m′=1000 every step** (λ=1e-6 floors `scaledRes≈1.27e-06…2.79e-05`,
+  still ≫ rtol). All 7 terms positive and growing in magnitude as
+  λ_rel shrinks: n=15 `+1.4986384011598255e-05` → n=10
+  `+3.0753542000545864e-03`, n=9 `+7.266708999254165e-03` (no sign
+  flips in this cell — flips were lam1em2-specific at n=10/n=9).
+- **λ-cell trend (observed, NOT a gate):** dJ/dalpha moves toward
+  the B0/ls reference `0.010758752333340225` as λ_rel ↓ —
+  lam1em2 `-2.886e-04` (λ=1e-2), lam1em4 `+3.340e-03` (1e-4),
+  lam1em6 `+1.057e-02` (1e-6). The D-c relErr comparison via
+  `d4_s4_analysis.py` is the gate; no relErr computed this session
+  (analysis runs only after all four λ cells).
+- **User decisions carried:** keep all 4 λ cells (29 Oct); "no new
+  runs today" honored — **lam1em8 NOT launched** (next session's
+  first action).
+- **State at session close (2026-10-30 ~18:20): NO reverse job
+  running** (`ps` count 0), docker `dafoam-dev` left up, memory
+  clean (free ≈4 GB). **Safe to close the laptop** — nothing to
+  lose: all four completed cells have result files + frozen logs;
+  the remaining cell (lam1em8) has not started (no half-written OUT
+  to worry about). Peak rss observed this session ≈5.3–5.6 GB.
+- **Next session (2026-10-31) first action:** launch **lam1em8**
+  (4b cell 4/4, corrected base-case template, `D4_S4_CELL=lam1em8`,
+  OUT `s4_lam1em8_h7_uniform`, log `s4_rev_lam1em8.log`), then
+  `d4_s4_analysis.py` → D-c table vs FD₇ + **λ\*** → 4c → 4d →
+  Step-5 → 4e. Handover: **`RestartOpenCOde_MiMo_session_31Oct2026.md`
+  (sole restart prompt); superseded
+  `RestartOpenCOde_MiMo_session_30Oct2026.md` moved to
+  `work/backup/superseded_30Oct2026/`.**
+- **PENDING DOCUMENTATION item above: unchanged, still NOT DONE —
+  carry until completed.**
+
 ## Notes
 
 The implementation should stay intentionally narrow and reviewable. The first milestone is not a full DAFoam contrail solver; it is the reduced gas-phase path that matches the validated CASSANDRA no-PBE physics.
+
+## Session — Step 4c complete; first Step-4d H=5 case done (2026-11-03)
+
+**Restart source of truth:** `/Users/lbosc/dafoam-source-docker/RestartOpenCOde_MiMo_session_03Nov2026.md` is the current self-contained restart prompt. It supersedes the 31-Oct prompt's status and resume instructions. Preserve this runbook's pre-existing uncommitted edits; do not commit unless asked.
+
+### Completed since the 31-Oct handover
+
+- **4b H=7 uniform λ sweep: all four cells complete.** The formal output is `work/logs/stageA/s4_analysis_post4b_20261103.txt`.
+
+  | Cell | `dJ/dalpha` | relErr vs FD7 | D-c primary `1e-4` / secondary `1e-3` |
+  |---|---:|---:|---|
+  | lam1em2 | -2.8861340488430074e-4 | 1.991 | neither met |
+  | lam1em4 | 3.3398656400707612e-3 | 10.47 | neither met |
+  | lam1em6 | 1.0572114028148318e-2 | 35.29 | neither met |
+  | lam1em8 | 1.0756857280308384e-2 | 35.93 | neither met |
+
+  The pre-registered `lambda*` rule selects `lam1em2` (`lambda_rel=1e-2`) as the lowest-relErr candidate, **not as a D-c pass**. All results share `J=208.00146013851761`; λ runs reached full `m'=1000` on all steps, as expected from the filtered residual floors.
+- **4c H=7 taper cross-fill: both cells complete.**
+  - Hann, `lam1em2`: `dJ/dalpha=-0.0034961935835706296`, relErr vs FD7 = 13.00; log `work/logs/stageA/s4_rev_lam1em2_h7_hann.log`.
+  - Half-cosine, `lam1em2`: `dJ/dalpha=0.0013728657247481916`, relErr vs FD7 = 3.713; `SWEEP_DONE elapsed=17662.7s`, log `work/logs/stageA/s4_rev_lam1em2_h7_halfcos.log`.
+  - Both miss both D-c thresholds. The refreshed table is `work/logs/stageA/s4_analysis_post4c_20261103.txt`.
+
+### Step-4d H=5 progress and queue failure
+
+- The first H=5 case, `lam1em2` uniform, completed on `/tmp/stage3/probe_stageA` with `D4_G5_STEPS=5`, window `n=15..11`. `SWEEP_DONE elapsed=11160.5s`; `dJ/dalpha=0.00020610595767556498`, `J=208.00146013851761`; relative error vs FD5 is `0.5649136` (neither D-c threshold met). Evidence: `work/logs/stageA/s4_rev_lam1em2_h5_uniform.log` and `work/logs/stageA/s4_lam1em2_h5_uniform/g5_adr_reverse_partial.txt`.
+- The detached queue then stopped before launching `lam1em4` uniform: `work/logs/stageA/s4_h5_sequence_20261103.log` records exit 127; `work/logs/stageA/s4_rev_lam1em4_h5_uniform.log` says `./scripts/d4_adr_env.sh: No such file or directory`. Root cause: queue omitted `cd /workspace` before using that relative path. The `lam1em4` result directory exists but is empty; no other H=5 cases ran. No reverse or queue process was active at final status check. This is a wrapper/cwd error, not a solver failure.
+- User instruction (2026-11-03): do not run any additional case in this session. For a future session, first inspect the container, queue log, and processes; do not re-launch the faulty queue. Resume remaining seven approved cases serially, explicitly from `/workspace`. Preserve the 66-byte launch-error log by renaming it to a unique `*_launch_error_20261103.log` before using the canonical log filename; the empty output directory may be reused. Confirm the executable env script, base-case/H5 pins, result identity, and completion after every run.
+- After all eight H=5 cases are complete and verified, run formal S4 analysis once to a new file (e.g. `s4_analysis_post4d_20261103.txt`) using `D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python scripts/d4_s4_analysis.py` from `/workspace`; then evaluate Step 5 against its unchanged pre-registration.
+
+### Decision and documentation notes
+
+- A Step-5 plateau is already impossible under its necessary H=7 D-c condition: none of the four H=7 uniform λ cells meets either D-c threshold. H=7 uniform signs also differ across λ. Finish the registered H=5 runs and record all criteria; do not reclassify this as a plateau.
+- There is a coverage inconsistency to report, not silently repair: the amendment-C rationale says the Step-5 grid retains at least two tapers across the full λ set at H=7, but amended 4c registers only Hann and half-cosine at `lambda*`. Do not add H=7 taper×λ runs or change the pre-registration without user approval.
+- Run 4e only if Step 5 selects a reported candidate under the existing protocol. If no plateau/candidate is selected, do not invent one; report that 4e is not triggered and ask the user whether to pursue Step-6 branch A (NILSS/NILSAS) or branch B (frozen-closure mean adjoint).
+- Still pending after the assessment: update `work/src/cassandra/dafoam_env_doc/dafoam_adjoint_derivation_texdir/dafoam_discrete_adjoint.tex` with the study and a λ-relative-residual plot using the H=7 uniform logs (`trueRel` and/or `scaledRes`, with the plotted quantity defined in the caption); mirror the final evidence and next decision in this runbook and the current restart prompt.
+
+- **Unchanged execution constraints:** one reverse job at a time; before each reverse launch remove `/tmp/stage3/probe_stageA/dynamicCode/*SHA1Digest*`; always use `D4_AD_MODE=ADR ./scripts/d4_adr_env.sh python ...`; use the base case plus `D4_G5_STEPS=H`, never the `_h5`/`_h7` FD-only case directories; do not overwrite logs/results; no resume/checkpoint is available for this sweep. Do not modify frozen G5/S2/S3/gate/OpenFOAM sources, tolerances, objectives, or physics. No commits unless asked.
+
+## Session — 2026-11-04: handover live-doc convention; 4d case 2/8 running
+
+- **Restart prompt rotation:** `RestartOpenCOde_MiMo_session_04Nov2026.md` is now the sole source of truth (superseded 03Nov note kept with a banner). It is a **living document**: it is to be updated after every state change — reverse launch, step milestones, `REV: DONE`, result verification, analysis, user decision — so the user can close the session/laptop at any time and resume from the file alone.
+- **Evidence preserved:** the exit-127 launch log was renamed to `work/logs/stageA/s4_rev_lam1em4_h5_uniform_launch_error_20261103.log`; the old queue log `s4_h5_sequence_20261103.log` is untouched. This session's serial launch records go to `work/logs/stageA/s4_h5_sequence_20261104.log`.
+- **Step-4d case 2/8 launched** 2026-11-04T07:58:27Z: `lam1em4` uniform, H=5, base case `/tmp/stage3/probe_stageA`, `D4_S4_CELL=lam1em4 D4_S2_TAPER=uniform D4_G5_STEPS=5`, OUT `s4_lam1em4_h5_uniform`, log `s4_rev_lam1em4_h5_uniform.log`. Identity accepted: `J=208.00146013851761`, `REV: PARTIAL sweep (D4_G5_STEPS=5, n=15..11)`. Steps n=15 and n=14 finished with `m'=1000` and no early stop. One reverse job at a time; remaining cells after it: lam1em6/lam1em8 uniform, then hann × lam1em2/4/6/8.
+- Safe-close rule recorded in the handover: these cases have no checkpoint; if a suspended/stop container leaves the active log without `REV: DONE`, preserve the partial log as `*_interrupted_<UTCdate>.log`, rule out a real solver/PETSc/OOM error, and relaunch fresh — never `D4_G5_RESUME`, never overwrite (the driver writes results with mode `"w"`).

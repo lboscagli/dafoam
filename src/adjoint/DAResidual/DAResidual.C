@@ -331,6 +331,14 @@ void DAResidual::calcPCMatWithFvMatrix(Mat PCMat)
         << abort(FatalError);
 }
 
+void DAResidual::reconstructDerivedOldTimeFields(const label)
+{
+}
+
+void DAResidual::restoreDerivedOldTimeFields()
+{
+}
+
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
 } // End namespace Foam

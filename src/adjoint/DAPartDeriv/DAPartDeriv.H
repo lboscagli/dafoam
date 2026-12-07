@@ -74,6 +74,7 @@ protected:
     void perturbStates(
         const Vec jacConColors,
         const Vec normStatePerturbVec,
+        const Vec fdStepScale,
         const label colorI,
         const scalar delta,
         Vec wVec);
@@ -84,7 +85,8 @@ protected:
         const Vec coloredColumn,
         const label transposed,
         Mat jacMat,
-        const scalar jacLowerBound = 1e-30) const;
+        const scalar jacLowerBound = 1e-30,
+        const PetscScalar* fdStepScaleGlobal = nullptr) const;
 
 public:
     // Constructors

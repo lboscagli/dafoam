@@ -1247,7 +1247,9 @@ void DASolver::getResiduals(double* residuals)
 
     // compute residuals
     this->updateStateBoundaryConditions();
+    this->daResidualPtr_->reconstructDerivedOldTimeFields(1);
     this->calcResiduals();
+    this->daResidualPtr_->restoreDerivedOldTimeFields();
 
     forAll(stateInfo_["volVectorStates"], idxI)
     {
@@ -1465,6 +1467,10 @@ PetscErrorCode DASolver::dRdWTMatVecMultFunction(Mat dRdWTMF, Vec vecX, Vec vecY
     if (!ctx->globalADTape4dRdWTInitialized)
     {
         ctx->initializeGlobalADTape4dRdWT();
+        // Mark the tape valid for reuse across subsequent products. Note the
+        // initialize* call runs calcResiduals()/updateStateBoundaryConditions()
+        // internally, both of which invalidate this flag; arming it here (after
+        // recording completes) is what keeps it set.
         ctx->globalADTape4dRdWTInitialized = 1;
     }
 
@@ -1482,7 +1488,12 @@ PetscErrorCode DASolver::dRdWTMatVecMultFunction(Mat dRdWTMF, Vec vecX, Vec vecY
     // NOTE: we need to normalize the vecY vector.
     ctx->normalizeGradientVec(vecArray);
     VecRestoreArray(vecY, &vecArray);
-    // clear the adjoint to prepare the next matrix-free GMRES iteration
+
+    // Clear the reverse adjoints of the registered residual outputs before the
+    // next product. Reuse of the recorded tape across GMRES iterations (no
+    // reset here) is correct: an isolated two-product probe matched the second
+    // product's output to the assembled matrix row to ~1e-9, so the passive
+    // registerInput/registerOutput state does not carry stale adjoints.
     ctx->globalADTape_.clearAdjoints();
 
 #endif
@@ -1519,6 +1530,9 @@ void DASolver::initializeGlobalADTape4dRdWT()
     this->globalADTape_.setPassive();
 
     // Now the tape is ready to use in the matrix-free GMRES solution
+    // NOTE: globalADTape4dRdWTInitialized is intentionally NOT set here; the
+    // internal calcResiduals()/updateStateBoundaryConditions() calls above clear
+    // it. The caller (dRdWTMatVecMultFunction) arms it after recording returns.
 #endif
 }
 
@@ -2024,6 +2038,7 @@ void DASolver::calcdRdWOldTPsiAD(
 
     // compute residuals
     this->updateStateBoundaryConditions();
+    this->daResidualPtr_->reconstructDerivedOldTimeFields(oldTimeLevel);
     this->calcResiduals();
 
     this->registerResidualOutput4AD();
@@ -2034,6 +2049,7 @@ void DASolver::calcdRdWOldTPsiAD(
 
     // get the deriv values
     this->assignStateGradient2Vec(dRdWOldTPsi, oldTimeLevel);
+    this->daResidualPtr_->restoreDerivedOldTimeFields();
 
     // NOTE: we need to normalize dRdWOldTPsi!
     this->normalizeGradientVec(dRdWOldTPsi);
@@ -3276,6 +3292,37 @@ void DASolver::writeMeshPoints(const double* points, const scalar timeVal)
     writePoints.write();
 }
 
+namespace
+{
+
+// Pre-materialize oldTime storage for a registered state field and sync the
+// field's timeIndex_ to the current runTime index, so the subsequent disk
+// assignment in readStateVars cannot be clobbered.
+// GeometricField::oldTime() lazily allocates field0 as a copy of the current
+// field WITHOUT syncing the parent timeIndex_; the later
+// updateStateBoundaryConditions() -> primitiveFieldRef() -> storeOldTimes()
+// then sees a timeIndex_ mismatch and shift-copies the current field over the
+// freshly assigned oldTime values. Calling oldTime() twice forces that shift
+// (and the timeIndex_ sync) to happen up front, before the disk assignment.
+// For level 2, one extra oldTime().oldTime() call materializes field00.
+template<class GeoField>
+void preMaterializeOldTime(GeoField& state, const label oldTimeLevel)
+{
+    if (oldTimeLevel == 1)
+    {
+        state.oldTime();
+        state.oldTime();
+    }
+    else if (oldTimeLevel == 2)
+    {
+        state.oldTime();
+        state.oldTime();
+        state.oldTime().oldTime();
+    }
+}
+
+} // end anonymous namespace
+
 void DASolver::readStateVars(
     scalar timeVal,
     label oldTimeLevel)
@@ -3314,6 +3361,8 @@ void DASolver::readStateVars(
         const word stateName = stateInfo_["volVectorStates"][idxI];
         volVectorField& state =
             const_cast<volVectorField&>(meshPtr_->thisDb().lookupObject<volVectorField>(stateName));
+
+        preMaterializeOldTime(state, oldTimeLevel);
 
         volVectorField stateRead(
             IOobject(
@@ -3363,6 +3412,8 @@ void DASolver::readStateVars(
         volScalarField& state =
             const_cast<volScalarField&>(meshPtr_->thisDb().lookupObject<volScalarField>(stateName));
 
+        preMaterializeOldTime(state, oldTimeLevel);
+
         volScalarField stateRead(
             IOobject(
                 stateName,
@@ -3410,6 +3461,8 @@ void DASolver::readStateVars(
         const word stateName = stateInfo_["modelStates"][idxI];
         volScalarField& state =
             const_cast<volScalarField&>(meshPtr_->thisDb().lookupObject<volScalarField>(stateName));
+
+        preMaterializeOldTime(state, oldTimeLevel);
 
         volScalarField stateRead(
             IOobject(
@@ -3463,6 +3516,8 @@ void DASolver::readStateVars(
 
         if (maxOldTimes >= oldTimeLevel)
         {
+            preMaterializeOldTime(state, oldTimeLevel);
+
             surfaceScalarField stateRead(
                 IOobject(
                     stateName,
@@ -3522,6 +3577,8 @@ void DASolver::readStateVars(
         {
             volScalarField& state = meshPtr_->thisDb().lookupObjectRef<volScalarField>(oldTimeStateName);
 
+            preMaterializeOldTime(state, oldTimeLevel);
+
             volScalarField stateRead(
                 IOobject(
                     oldTimeStateName,
@@ -3567,6 +3624,8 @@ void DASolver::readStateVars(
         else if (meshPtr_->thisDb().foundObject<volVectorField>(oldTimeStateName))
         {
             volVectorField& state = meshPtr_->thisDb().lookupObjectRef<volVectorField>(oldTimeStateName);
+
+            preMaterializeOldTime(state, oldTimeLevel);
 
             volVectorField stateRead(
                 IOobject(

@@ -38,6 +38,8 @@ DAFunction/DAFunctionPatchMean.C
 DAFunction/DAFunctionTotalPressureRatio.C
 DAFunction/DAFunctionTotalTemperatureRatio.C
 DAFunction/DAFunctionVariableVolSum.C
+DAFunction/DAFunctionRadialSlabMean.C
+DAFunction/DAFunctionProfileMisfit.C
 DAFunction/DAFunctionLocation.C
 DAFunction/DAFunctionMeshQualityKS.C
 DAFunction/DAFunctionVonMisesStressKS.C

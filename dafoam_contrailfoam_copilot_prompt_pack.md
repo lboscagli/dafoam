@@ -686,3 +686,76 @@ The first milestone is complete only when all conditions hold:
 6. No aerosol/PBE, vaporSink, latentSource, or microphysics code is active in the wrapper. — **done (verified in field creation and equation includes)**
 7. The implementation has a small LES regression case and a documented build/run procedure. — **pending (Phase C3); build procedure documented in `DAContrailFoam_runbook.md`**
 8. ADR/ADF support is explicitly marked as future work unless separately implemented and derivative-validated. — **done (marked; AD libs stale, rebuild gated on Phase D4)**
+
+## Session record — 2026-10-20: old-time derived-field reconstruction diagnostic and repair
+
+**Status: implemented, built, locally validated (G2/T1/T2/T3 PASS on the
+Stage-A probe). This is NOT an ADR-support claim. G5 has not passed
+(AD side still blocked by the matrix-free shell stall). G6 pending.
+Level-2/BDF2 old-time reconstruction unsupported. Long-horizon adjoint
+not yet reclassified as stable (T5 short-window sweep pending).**
+
+### What the repair is
+
+Root cause of the Stage-A reverse-sweep dead T pathway (n=11 sign
+flip): derived old-time fields `rho.oldTime`, `he.oldTime`,
+`psi.oldTime`, `K.oldTime` (plus reconstructed `N2.oldTime`) were
+never reconstructed from the registered old-time independent states —
+first-access `storeOldTimes` shift-copies left them tape-inactive.
+Measured pre-fix: T-group of `(dR/dWold)^T·ones` nz=0/5593 at
+n=15,12,11,8,7; old-T FD exactly 0.0; old-p/current-T controls nonzero.
+
+### Design scope (exact)
+
+Level-1 Euler old-time reconstruction only (FatalError otherwise).
+No `storeOldTime`, `setTime`, `thermo.correct`, driver, tolerance, or
+physics-model change. Two default no-op virtuals on `DAResidual`
+(`reconstructDerivedOldTimeFields`, `restoreDerivedOldTimeFields`)
+overridden by `DAResidualContrailFoam`; hooked in
+`DASolver::getResiduals` and `DASolver::calcdRdWOldTPsiAD`.
+`he_old = thermo.he(p0,T0)` and per-mixture `psi(p0,T0)` evaluated
+with Y currents temporarily mapped to old composition;
+`rho_old = p0*psi_old`; `K_old = 0.5*magSqr(U0)`;
+`N2_old = 1 − O2_old − CO2_old − H2O_old` (clamped).
+
+### Changed source files (uncommitted; commit only on explicit request)
+
+- `src/adjoint/DAResidual/DAResidual.H` / `.C` — virtuals + no-op defaults
+- `src/adjoint/DAResidual/DAResidualContrailFoam.H` / `.C` — override,
+  mixturePtr_, snapshot structs
+- `src/adjoint/DASolver/DASolver.C` — hook call sites
+- `src/adjoint/DAModel/DATurbulenceModel/DADynamicKEqn.C` — compressible
+  rho copy-ctor (preserves field0Ptr_/oldTime history)
+
+### Local validation (2026-10-20, container dafoam-dev, probe_stageA)
+
+- G2 parity PASS: `max_abs_diff=0`, 0/950516 (norm2
+  5205369.2529319227, absmax 1400533.6289946034) — `work/logs/g2_compare.log`.
+- T1 PASS: T-group nz=5593/5593 at n=15,12,11,8,7 (was 0/5593); n=11
+  total norm2 7.774e6 → 4.014e10 — `work/logs/stageA/opsgrp_postfix.log`.
+- T2 PASS: oldT FD 0.0 → −3.6485e13; AD−FD rel 1.006e-6 ≤ 1e-4;
+  current-T control unchanged; **old-p control changed (7.27e12 →
+  1.83e13) — expected**, the repair adds p_old pathways —
+  `work/logs/stageA/{opsfd,opsdir}_postfix.log`.
+- T3 PASS: bitwise invariance of states and of all 7 residual fields
+  across one `calcdRdWOldTPsiAD(1)` (no reconstruction leak on the
+  unhooked path) — `work/logs/stageA/t3_invariance_postfix.log`.
+- Known pre-existing artifact (not this repair): the first
+  `read_states` after a fresh `setTime` leaves `T_old` = T-current for
+  fields without a pre-allocated oldTime (only `T` here); a second
+  identical `read_states` loads disk (`work/scripts/d4_p3_t0bisect.py`,
+  `work/logs/stageA/t0bisect3.log`).
+
+### Review checklist for future patches touching this area
+
+Reject or re-review any patch that:
+
+- reconstructs old-time fields beyond level 1 (BDF2/level-2) without a
+  separate design;
+- writes `T_old`/`he_old`/`psi_old`/`rho_old` outside the
+  snapshot→map→reconstruct→restore sequence, or drops the Y-current
+  restore;
+- changes `thermo.correct`/`storeOldTimes`/`setTime` semantics to make
+  reconstruction "work";
+- claims ADR support, G5 passage, or long-horizon adjoint stability on
+  the basis of this local validation.

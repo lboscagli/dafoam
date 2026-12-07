@@ -1,13 +1,41 @@
-# Session Handover — 2026-10-06 (end of day): restart here tomorrow
+# Session Handover — historical archive; current state 2026-11-03
 
-> **SESSION STATE MOVED (2026-10-19, re-issued at close).** Do not restart from
-> this file. The old-time derived-field reconstruction repair (root cause of
-> the ADR reverse-sweep dead T pathway / n=11 sign flip) is **implemented and
-> compiled** (`libDASolverADR.so`, 2026-10-19 15:45) but **not yet validated**
-> (G2/T1/T2/T3 pending). **Restart from
-> `RestartOpenCOde_MiMo_session_20Oct2026.md` §0** and
-> `dacontrailfoam_oldtime_reconstruction_authorization_prompts.md` (Prompt 2
-> next). Everything below this banner is historical, kept for evidence only.
+> **CURRENT RESTART (2026-11-03).** The entries below are historical.
+> For an agent-agnostic, self-contained status, live-job checks, exact
+> continuation steps, constraints, and paste-ready prompt, read
+> `/Users/lbosc/dafoam-source-docker/RestartOpenCOde_MiMo_session_03Nov2026.md`.
+> H=5 lam1em2 uniform completed (`dJ/dalpha=2.0610595767556498e-4`,
+> SWEEP_DONE 11160.5 s). The serial queue stopped before the next case
+> (exit 127: missing `./scripts/d4_adr_env.sh` because it did not `cd
+> /workspace`). No case or queue is running. User requested no further
+> case runs in this session. Tomorrow, inspect the queue/logs/processes
+> and follow the corrected serial restart procedure in the prompt.
+
+> **SESSION STATE MOVED (2026-10-29, re-issued at close).**
+> Do not restart from this file (nor from the 21Oct/13Oct restart
+> prompts referenced below — all superseded). **Restart from
+> `RestartOpenCOde_MiMo_session_30Oct2026.md` §6** — six-step
+> adjoint-decision protocol, Step-4b λ cells in progress: lam1em2 DONE
+> (dJ/dalpha=-0.00028861340488430074, full m'=1000, ~5.3 h/cell),
+> lam1em4 RUNNING at close 2026-10-29 17:15; then lam1em6 → lam1em8 →
+> analysis/λ* → 4c/4d → Step-5 → 4e. Everything below this banner is
+> historical, kept for evidence only.
+
+> **SESSION STATE MOVED (2026-10-19, re-issued at close; updated 2026-10-20).**
+> Do not restart from this file. State at close 2026-10-20: the reconstruction
+> repair AND Fix #2 (`readStateVars` oldTime pre-materialization) are
+> **implemented, built, locally validated** (G2/T1/T2/T3 PASS after the
+> fix #2 rebuild; M0→S flip eliminated). T5 short-window reverse sweep
+> **NOT PASS** — user-stopped at n=8 (dual amplification persists);
+> accounting audit of the driver: CLEAN. See runbook "Session 2026-10-20"
+> (repair validation, Fix #2, T5 sections).
+> **Restart from `RestartOpenCOde_MiMo_session_21Oct2026.md` §0** — next
+> work is the pre-registered six-step adjoint-decision protocol (FD anchor →
+> taper → regularization → horizon grid → plateau decision → NILSS/NILSAS or
+> frozen-closure mean branch). Frozen-mean design note + protocol exist in
+> chat only (persist pending user approval). G5/G6 remain pending. No
+> ADR-support claim until G5 passes. Everything below this banner
+> is historical, kept for evidence only.
 
 > **SESSION STATE MOVED (2026-10-12, re-issued at close).** Do not restart from
 > this file's §0 block below: it describes a state that has since been superseded
@@ -238,3 +266,44 @@ docker exec dafoam-dev bash --noprofile --norc -c 'cd /workspace && \
 7. **Update `work/src/cassandra/dafoam_env_doc/texdir_doc/contrailfoam_dafoam_math.tex`**
    (467 lines) with the C++ changes and the theoretical model — user
    directive, do it once the C++ side settles.
+
+---
+
+## Old-time derived-field reconstruction diagnostic and repair (2026-10-20)
+
+**Status: implemented, built, locally validated (G2/T1/T2/T3 PASS).
+No ADR-support claim. G5 not passed (AD side still blocked by the
+shell-Krylov stall, unchanged by this repair). G6 pending. Level-2/BDF2
+unsupported. Long-horizon adjoint NOT yet reclassified as stable
+(T5 short-window sweep pending).**
+
+- **Pre-fix evidence (2026-10-19, probe_stageA):** T-group of
+  `(dR/dWold)^T·ones` nz=0/5593 (l2=0) at n=15,12,11,8,7; old-T FD
+  exactly 0.0; controls old-p FD=7.2660408167e+12 and current-T
+  FD=3.6485756684e+13 nonzero.
+- **Root cause:** derived old-time `rho`, `he`, `psi`, and `K` (plus
+  reconstructed `N2`) were not reconstructed from registered old-time
+  independent states — first-access `storeOldTimes` shift-copies made
+  them tape-inactive constants.
+- **Scope:** level-1 Euler old-time reconstruction only; no
+  `storeOldTime`, `setTime`, `thermo.correct`, driver, tolerance, or
+  physics-model change. Changed files: `DAResidual.H/.C`,
+  `DAResidualContrailFoam.H/.C`, `DASolver.C`, `DADynamicKEqn.C`
+  (uncommitted; commit only on explicit request).
+- **Validation (2026-10-20):** G2 PASS (max_abs_diff=0, 0/950516);
+  T1 PASS (T-group nz=5593/5593 at all n; n=11 norm2 7.774e6→4.014e10);
+  T2 PASS (oldT FD 0→−3.6485e13; |AD−FD|/|FD|=1.006e-6 ≤ 1e-4;
+  curT control unchanged; **old-p control changed 7.27e12→1.83e13 —
+  expected**, new p_old pathways); T3 PASS (bitwise invariance across
+  one `calcdRdWOldTPsiAD(1)`; no reconstruction leak on the unhooked
+  residual path). Logs: `work/logs/g2_compare.log`,
+  `work/logs/stageA/{opsgrp,opsfd,opsdir,t3_invariance}_postfix.log`.
+- **Pre-existing artifact (not a repair defect):** a first
+  `read_states` at a fresh `setTime` leaves `T_old` = T-current (the
+  first level-1 assignment is lost for fields without a pre-allocated
+  oldTime — only `T` here); a second identical `read_states` loads the
+  disk values (`d4_p3_t0bisect.py`, `t0bisect3.log`). AD and FD see
+  identical T_old on the production single-read path.
+- Full numbers: runbook → "Session 2026-10-20". Next: T5 short-window
+  reverse sweep, then the long sweep; G5 verdict under D-c still
+  outstanding.

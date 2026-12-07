@@ -61,9 +61,8 @@ LIB_LIBS = \
     $(shell python3-config --ldflags) \
     -fno-lto
 
-# CASSANDRA PBE lib (double-only): orig builds construct aerosolMicrophysics;
-# AD builds must not carry the DT_NEEDED so they load without the lib present.
-ifeq ($(WM_AD_MODE),)
+# CASSANDRA PBE lib: orig builds link the double lib (WM_AD_MODE empty);
+# ADR/ADF builds link the $(WM_AD_MODE)-suffixed lib built by G-N1d. The
+# N1.2 residual Layer-1 block references aerosolMicrophysics in every build.
 LIB_LIBS += \
-    -L$(CASSANDRA_ROOT)/platforms/linux64GccDPInt32Opt/lib -laerosolMicrophysics
-endif
+    -L$(CASSANDRA_ROOT)/platforms/linux64GccDPInt32Opt/lib -laerosolMicrophysics$(WM_AD_MODE)

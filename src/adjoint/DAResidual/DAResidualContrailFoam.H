@@ -30,6 +30,7 @@
 #include "sensibleEnthalpy.H"
 #include "sutherlandTransport.H"
 #include "Switch.H"
+#include "aerosolMicrophysics.H"
 
 namespace Foam
 {
@@ -82,6 +83,21 @@ protected:
     Switch heatCouplingActive_;
     const volScalarField& vaporSink_;
     const volScalarField& latentSource_;
+
+    // Layer-1 PBE source block (N1.2, R2 convention): when
+    // momentSourceActive is true, each moment residual is evaluated at the
+    // pre-state reconstruction Ystar = state - dt*S(Ystar) (fixed point),
+    // with S assembled by a residual-owned growth-only aerosol instance.
+    Switch momentSourceActive_;
+    autoPtr<aerosolMicrophysics> aerosolSrc_;
+    // Ystar lists in lib ref order: M0_a, M1_a, M0_l, M1_l, M0_i, M1_i
+    // (index ph*2+q; mode j at [j]), matching momentNames_ layout
+    // mi = j*6 + ph*2 + q.
+    PtrList<volScalarField> Ystar_[6];
+    autoPtr<volScalarField> XvRes_;
+    autoPtr<volScalarField> vaporSinkLocal_;
+    autoPtr<volScalarField> latentSourceLocal_;
+    label iH2O_;
 
     // Actual OpenFOAM multicomponent thermodynamic model and composition.
     psiReactionThermo& thermo_;
@@ -149,6 +165,12 @@ protected:
     void putBackOldTimeSnapshot(
         volScalarField& field,
         const oldTimeSnap& snap) const;
+
+    // Layer-1 helpers (only used when momentSourceActive_): recompute the
+    // vapor mole fraction from the current species states, then run the
+    // R2 fixed point that fills the Ystar reconstruction fields.
+    void computeXvField();
+    void updateLayer1Sources();
 
 public:
     TypeName("DAContrailFoam");

@@ -126,7 +126,7 @@ for (label j = 0; j < nMomentModes_; ++j)
         const dimensionedScalar mZero
         (
             "zero",
-            q == 0 ? dimless : dimVolume,
+            q == 0 ? dimensionSet(0,-3,0,0,0,0,0) : dimless,
             0.0
         );
         phaseLists[momentIdx]->set

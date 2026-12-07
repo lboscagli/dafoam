@@ -1,5 +1,15 @@
 # Phase D4 / G5 — Data Handover Runbook (2026-10-07)
 
+> **SESSION STATE MOVED (2026-10-29).** Do not restart from this file's
+> §0 paste block (it is the 2026-10-07 state). **Restart from
+> `RestartOpenCOde_MiMo_session_30Oct2026.md` §6** — six-step
+> adjoint-decision protocol Steps 1–4a recorded, amendments B+C
+> applied, B0 amended-rule GATE PASS; Step-4b λ cells: lam1em2 DONE
+> (dJ/dalpha=-0.00028861340488430074, full m'=1000, ~5.3 h/cell),
+> lam1em4 RUNNING at close 2026-10-29 17:15; remaining lam1em6 →
+> lam1em8 → `d4_s4_analysis.py`/λ* → 4c/4d → Step-5 → 4e. Everything
+> below is historical, kept for evidence only.
+
 > **Purpose:** self-contained briefing so another agent can be prompted with this
 > file alone and continue the work. Everything needed (environment, commands,
 > state, evidence, next actions, rules) is below.
@@ -511,3 +521,74 @@ Prompts: `dacontrailfoam_agent_prompt_sequence_13Oct2026.md` (C2* → R6).
   only on explicit user request. R6 against the incomplete log would FATAL
   (`d4_g5_analysis.py:96–99`, no gated `REV: dJ/dalpha=`). Live work: R8
   (math document) and Part II (primal parity).
+
+## 13. Addendum — 2026-10-20 (old-time reconstruction repair — locally validated)
+
+**Status: implemented, built, locally validated (G2/T1/T2/T3 PASS).
+No ADR-support claim. G5 verdict still unchanged: FD side PASS, AD side
+not evaluable under the old dead-T pathway — the repair removes that
+blocker but the shell-Krylov stall (§6) remains; G5/G6 pending.**
+
+- The Stage-A reverse-sweep root cause (dead T old-time pathway, n=11
+  sign flip) was diagnosed as missing reconstruction of derived
+  old-time `rho/he/psi/K` (+ `N2` closure) and **repaired**
+  (level-1 Euler only; 4 source files: `DAResidual.H/.C`,
+  `DAResidualContrailFoam.H/.C`, `DASolver.C`, `DADynamicKEqn.C`;
+  rebuild `libDASolverADR.so` 2026-10-19 15:45). Design and pre-fix
+  numbers: runbook → Sessions 2026-10-19/2026-10-20.
+- Validation 2026-10-20 (probe_stageA, step 11): G2 parity PASS
+  (max_abs_diff=0); T-group of `(dR/dWold)^T·ones` nz=0→5593/5593 at
+  n=15,12,11,8,7; oldT FD 0.0→−3.6485e13 with AD-vs-FD rel 1.006e-6;
+  T3 invariance bitwise PASS across one `calcdRdWOldTPsiAD(1)`.
+- Note for G5 replays: a first `read_states` leaves `T_old` = T-current
+  (pre-existing `readStateVars` first-touch artifact); a second
+  identical `read_states` loads disk. Single-read = production path;
+  AD and FD agree on it.
+- Next for G5 (unchanged order): decide shell-Krylov path or explicit
+  route; revert D-a fix 2/3; re-run G2 after any rebuild; Krylov sweep
+  under the D-c rule. This addendum does NOT reclassify G5 or the
+  long-horizon adjoint as stable.
+
+## 14. Addendum — 2026-10-21 (frozen-closure stationary mean branch — PROPOSED design, reconstructed)
+
+**Status: proposed (design only, zero code). This is Step-6 branch B of the
+six-step adjoint-decision protocol, not a parallel verdict. No ADR-support
+claim; G5/G6 pending; nothing committed.**
+
+- **Provenance / caveat:** the design was delivered in chat only on
+  2026-10-20 and is *reconstructed* 2026-10-21 from
+  `RestartOpenCOde_MiMo_session_21Oct2026.md` §4a (original chat text
+  unrecoverable). Full note:
+  `work/src/dafoam/DAContrailFoam_frozen_closure_mean_design.md`.
+  **All numeric gates in it are re-proposed and require user confirmation
+  before they are treated as pre-registered.**
+- **Why:** the reverse dual amplifies beyond a clean ~6–7-step window and
+  Fix #1 + Fix #2 did not cure it (T5 NOT PASS, 2026-10-20), so this branch
+  changes the *problem*: solve a stationary compressible Favre system with
+  every unclosed term frozen from a base run, instead of marching a dual.
+- **Design in one line:** stationary continuity/momentum/enthalpy/species
+  (+ stationary SGS-k) with `R̄_ij`, `q̄_j`, `F_kj` and the SGS flux fields
+  (`k`, `ε_sgs`, `ε_tot`, `cellLength`, `τ_eddy`, … — the
+  `turbulenceScales_dynamicKEqn` output list) held constant and registered
+  AD-passive; control = `alphaJet`; objective = `meanTOutlet` (no `timeOp`)
+  + `(λ/2)‖α−α_ref‖²`; new solver family **`DAContrailFoamMean`**.
+- **Reuse:** mesh/thermo/species, `DAFunction` + `meanTOutlet` dictionary,
+  `inputInfo`, route-B Krylov pattern (as a NEW script), gate conventions,
+  union env. **No reuse:** `d4_g5_adr_reverse.py`, `timeOp`/`getdFScaling`,
+  old-time reconstruction and both fixes, T5 checkpoints — a steady solver
+  has no time index, i.e. it dodges the entire defect surface repaired on
+  2026-10-19/20.
+- **Ladder A–E / milestones M0–M3:** A steady-primal convergence; B frozen
+  injection fidelity; C gradient verification (FD 25% rule + `|AD−FD|/|FD|
+  ≤ 1e-4`); D λ-decade stability (≤5% spread); E surrogate fidelity vs the
+  unsteady truth *including the sign/magnitude of `dJ/dα` against the
+  protocol Step-1 FD anchor*. M0 = standalone **stats extractor, no DAFoam
+  code** (= "Prompt D fallback" of the 21Oct restart, runs in parallel with
+  the protocol); M1 stationary primal; M2 stationary AD; M3 regularised loop.
+- **Limitations binding any claim:** frozen-closure bias
+  (`∂closure/∂α ≡ 0`, frozen-turbulence class); steady-solution-of-mean ≠
+  mean-of-unsteady; stationarity may simply fail for the jet (a result, not
+  a bug to relax tolerances over); mean objective only, no PBE/aerosol.
+- Relation to §13: unchanged — none of this reclassifies G5, G6 or the
+  long-horizon adjoint; it is the *fallback* if protocol Step 5 finds no
+  plateau (Step 6 branch B; branch A is NILSS/NILSAS).

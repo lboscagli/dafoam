@@ -43,6 +43,7 @@ DAPartDeriv::DAPartDeriv(
 void DAPartDeriv::perturbStates(
     const Vec jacConColors,
     const Vec normStatePerturbVec,
+    const Vec fdStepScale,
     const label colorI,
     const scalar delta,
     Vec wVec)
@@ -56,12 +57,19 @@ void DAPartDeriv::perturbStates(
         jacConColors: the coloring vector for this Jacobian, obtained from Foam::DAJacCon
     
         normStatePerturbVec: state normalization vector, 1.0 means no normalization, the 
-        actually perturbation added on the wVec is normStatePerturbVec * delta
+        actually perturbation added on the wVec is normStatePerturbVec * fdStepScale * delta
+
+        fdStepScale: per-state FD step scale, |W| + 1.0. The stock absolute
+        step (adjPartDerivFDStep.State) is a no-op for large states (e.g.
+        moment fields with max|W| ~ 4.5e12 have ULP ~ 1e-3 > 1e-6) and
+        quantizes for W ~ 1e10; the relative scale fixes those while
+        recovering the absolute step ~ delta for |W| <= 1 (species, phi,
+        tiny moment states). G-N1f root cause.
 
         colorI: we perturb the rows that associated with the coloring index colorI
 
         delta: the delta value for perturbation the actually perturbation added on 
-        the wVec is normStatePerturbVec * delta
+        the wVec is normStatePerturbVec * fdStepScale * delta
 
     Input/Output:
         wVec: the perturbed state variable vector
@@ -70,10 +78,11 @@ void DAPartDeriv::perturbStates(
         Assuming we have five element in wVec {0.1, 0.5, 1.0, 1.5, 2.0}
         If jacConColors reads {0, 0, 1, 0, 1},
         normStatePerturbVec reads {1.0, 1.0, 0.5, 1.0, 0.1}
+        fdStepScale reads {1.1, 1.5, 2.0, 2.5, 3.0}
         colorI = 1, delta = 0.01
 
         Then after calling this function wVec reads
-        {0.1, 0.5, 1.005, 1.5, 2.001}
+        {0.1, 0.5, 1.01, 1.5, 2.003}
     */
     PetscInt Istart, Iend;
     VecGetOwnershipRange(jacConColors, &Istart, &Iend);
@@ -83,6 +92,9 @@ void DAPartDeriv::perturbStates(
 
     const PetscScalar* normStateArray;
     VecGetArrayRead(normStatePerturbVec, &normStateArray);
+
+    const PetscScalar* stepScaleArray;
+    VecGetArrayRead(fdStepScale, &stepScaleArray);
 
     PetscScalar* wVecArray;
     VecGetArray(wVec, &wVecArray);
@@ -96,13 +108,15 @@ void DAPartDeriv::perturbStates(
         label colorJ = colorArray[relIdx];
         if (colorI == colorJ)
         {
-            wVecArray[relIdx] += deltaVal * normStateArray[relIdx];
+            wVecArray[relIdx] +=
+                deltaVal * normStateArray[relIdx] * stepScaleArray[relIdx];
         }
     }
 
     VecRestoreArrayRead(jacConColors, &colorArray);
     VecRestoreArray(wVec, &wVecArray);
     VecRestoreArrayRead(normStatePerturbVec, &normStateArray);
+    VecRestoreArrayRead(fdStepScale, &stepScaleArray);
 
     return;
 }
@@ -112,7 +126,8 @@ void DAPartDeriv::setPartDerivMat(
     const Vec coloredColumn,
     const label transposed,
     Mat jacMat,
-    const scalar jacLowerBound) const
+    const scalar jacLowerBound,
+    const PetscScalar* fdStepScaleGlobal) const
 {
     /*
     Description:
@@ -129,6 +144,13 @@ void DAPartDeriv::setPartDerivMat(
         all the other cases, set it to 0
 
         jacLowerBound: any |value| that is smaller than lowerBound will be set to zero in PartDerivMat
+
+        fdStepScaleGlobal: replicated per-state FD step scale (|W| + 1.0,
+        indexed by global state index). The colored FD measurement stored in
+        resVec is J[r,i] * normState_i * fdStepScale_i (see perturbStates);
+        dividing by fdStepScale_i recovers the stock J[r,i] * normState_i
+        semantics (raw dR/dW when normalizeStates is empty). nullptr skips
+        the division (legacy absolute-step behavior).
 
     Output:
         jacMat: the jacobian matrix to set
@@ -187,6 +209,14 @@ void DAPartDeriv::setPartDerivMat(
         {
             rowI = i;
             val = resVecArray[relIdx];
+            // remove the per-state FD step scale so the stored entry keeps
+            // the stock J * normState semantics (raw J for empty
+            // normalizeStates); colI may be off-proc, hence the replicated
+            // fdStepScaleGlobal array
+            if (fdStepScaleGlobal != nullptr)
+            {
+                val /= fdStepScaleGlobal[colI];
+            }
             // if val < bound, don't set the matrix. The exception is that
             // we always set values for diagonal elements (colI==rowI)
             // Another exception is that jacLowerBound is less than 1e-16
@@ -401,6 +431,42 @@ void DAPartDeriv::calcPartDerivMat(
     Vec normStatePerturbVec;
     this->setNormStatePerturbVec(&normStatePerturbVec);
 
+    // G-N1f: per-state FD step scale |W| + 1.0. The colored forward FD uses
+    // perturbation delta * normState * fdStepScale; the stored Jacobian is
+    // divided by fdStepScale again (see setPartDerivMat), keeping the stock
+    // J * normState entry semantics while making the step relative for large
+    // states (fixes the ULP no-op at max|W| ~ 4.5e12 and the 1-ulp
+    // quantization at W ~ 1e10) and absolute ~ delta for |W| <= 1.
+    Vec fdStepScale;
+    VecDuplicate(wVec, &fdStepScale);
+    {
+        PetscInt IstartS, IendS;
+        VecGetOwnershipRange(wVec, &IstartS, &IendS);
+        const PetscScalar* wArr;
+        VecGetArrayRead(wVec, &wArr);
+        PetscScalar* sArr;
+        VecGetArray(fdStepScale, &sArr);
+        for (PetscInt i = IstartS; i < IendS; i++)
+        {
+            sArr[i - IstartS] = PetscAbsScalar(wArr[i - IstartS]) + 1.0;
+        }
+        VecRestoreArrayRead(wVec, &wArr);
+        VecRestoreArray(fdStepScale, &sArr);
+    }
+    // replicated copy so setPartDerivMat can look up the scale of columns
+    // that live on another proc (coloredColumn entries are global indices)
+    Vec fdStepScaleAll;
+    VecScatter fdStepScatter;
+    VecScatterCreateToAll(fdStepScale, &fdStepScatter, &fdStepScaleAll);
+    VecScatterBegin(
+        fdStepScatter, fdStepScale, fdStepScaleAll, INSERT_VALUES,
+        SCATTER_FORWARD);
+    VecScatterEnd(
+        fdStepScatter, fdStepScale, fdStepScaleAll, INSERT_VALUES,
+        SCATTER_FORWARD);
+    const PetscScalar* fdStepScaleAllArr;
+    VecGetArrayRead(fdStepScaleAll, &fdStepScaleAllArr);
+
     dictionary mOptions;
     mOptions.set("updateState", 1);
     mOptions.set("updateMesh", 0);
@@ -427,7 +493,7 @@ void DAPartDeriv::calcPartDerivMat(
         assignValueCheckAD(dlt, delta);
         PetscScalar* warr;
         VecGetArray(wNewD, &warr);
-        warr[J] += dlt;
+        warr[J] += dlt * (PetscAbsScalar(warr[J]) + 1.0);
         VecRestoreArray(wNewD, &warr);
         Vec resB;
         VecDuplicate(wVec, &resB);
@@ -471,7 +537,7 @@ void DAPartDeriv::calcPartDerivMat(
         assignValueCheckAD(dlt, delta);
         PetscScalar* warr;
         VecGetArray(wNewD, &warr);
-        warr[J] += dlt;
+        warr[J] += dlt * (PetscAbsScalar(warr[J]) + 1.0);
         VecRestoreArray(wNewD, &warr);
         Vec resB;
         VecDuplicate(wVec, &resB);
@@ -508,6 +574,7 @@ void DAPartDeriv::calcPartDerivMat(
         this->perturbStates(
             daJacCon_.getJacConColor(),
             normStatePerturbVec,
+            fdStepScale,
             color,
             delta,
             wVecNew);
@@ -544,7 +611,9 @@ void DAPartDeriv::calcPartDerivMat(
 
         // compute the colored coloumn and assign resVec to jacMat
         daJacCon_.calcColoredColumns(color, coloredColumn);
-        this->setPartDerivMat(resVec, coloredColumn, transposed, jacMat, jacLowerBound);
+        this->setPartDerivMat(
+            resVec, coloredColumn, transposed, jacMat, jacLowerBound,
+            fdStepScaleAllArr);
 
         // D4 P3 scatter probe: MUST run after calcColoredColumns. Checks which
         // rows of the color-loop FD response actually get assigned to state
@@ -638,6 +707,12 @@ void DAPartDeriv::calcPartDerivMat(
             VecRestoreArrayRead(coloredColumn, &colArr);
         }
     }
+
+    // release the FD step scale vectors
+    VecRestoreArrayRead(fdStepScaleAll, &fdStepScaleAllArr);
+    VecScatterDestroy(&fdStepScatter);
+    VecDestroy(&fdStepScaleAll);
+    VecDestroy(&fdStepScale);
 
     // call masterFunction again to reset the wVec to OpenFOAM field
     daResidual.masterFunction(mOptions, xvVec, wVec, resVecRef);

@@ -53,6 +53,10 @@ DAResidualContrailFoam::DAResidualContrailFoam(
       vaporSink_(mesh_.thisDb().lookupObject<volScalarField>("vaporSink")),
       latentSource_(
           mesh_.thisDb().lookupObject<volScalarField>("latentSource")),
+      momentSourceActive_(
+          mesh_.time().controlDict().lookupOrDefault<Switch>(
+              "momentSourceActive", false)),
+      iH2O_(-1),
       thermo_(const_cast<psiReactionThermo&>(
           mesh_.thisDb().lookupObject<psiReactionThermo>(
               "thermophysicalProperties"))),
@@ -182,6 +186,153 @@ DAResidualContrailFoam::DAResidualContrailFoam(
             }
         }
     }
+
+    if (momentSourceActive_)
+    {
+        if (momentNames_.size() == 0)
+        {
+            FatalErrorInFunction
+                << "momentSourceActive = true requires nAerosolModes >= 1 "
+                << "in controlDict."
+                << exit(FatalError);
+        }
+
+        const Switch aerosolActiveSw =
+            mesh_.time().controlDict().lookupOrDefault<Switch>(
+                "aerosolActive", false);
+        if (aerosolActiveSw)
+        {
+            FatalErrorInFunction
+                << "momentSourceActive = true cannot be combined with "
+                << "aerosolActive = true: the primal PBE instance already "
+                << "owns the aerosol field names in the registry. The N1.2 "
+                << "Layer-1 residual runs against PBE-off primals only."
+                << exit(FatalError);
+        }
+
+        iH2O_ = composition_.species().find(word("H2O"));
+        if (iH2O_ < 0)
+        {
+            FatalErrorInFunction
+                << "momentSourceActive = true requires an H2O species in "
+                << "thermophysicalProperties (vapour mole fraction Xv)."
+                << exit(FatalError);
+        }
+
+        const label nModes = momentNames_.size() / 6;
+        aerosolSrc_.reset(new aerosolMicrophysics(nModes, mesh_));
+
+        if (aerosolSrc_->enableEvaporationSublimation())
+        {
+            FatalErrorInFunction
+                << "momentSourceActive = true (Layer-1 growth shell) is "
+                << "incompatible with enableEvaporationSublimation = true "
+                << "in constant/aerosolModes: the evaporation deactivation "
+                << "branch is deferred to Phase-8."
+                << exit(FatalError);
+        }
+        aerosolSrc_->setFreezingEnabled(false);
+
+        // Size the six per-phase moment lists first: PtrList::set goes
+        // through the unchecked UPtrList::set (ptrs_[i]), so a set() on an
+        // empty list is an out-of-bounds access (G-N1e switch-ON segfault).
+        for (label li = 0; li < 6; ++li)
+        {
+            Ystar_[li].setSize(nModes);
+        }
+
+        // Per-moment pre-state reconstruction fields (unregistered: they
+        // must never collide with the DB moment fields or a primal PBE
+        // instance). mi = j*6 + ph*2 + q with the lib ref order
+        // M0_a, M1_a, M0_l, M1_l, M0_i, M1_i.
+        forAll(momentNames_, mi)
+        {
+            const word& mStateName = momentNames_[mi];
+            const volScalarField& mState =
+                mesh_.thisDb().lookupObject<volScalarField>(mStateName);
+
+            Ystar_[mi % 6].set
+            (
+                mi / 6,
+                new volScalarField
+                (
+                    IOobject
+                    (
+                        mStateName + "_yStar",
+                        mesh_.time().timeName(),
+                        mesh_,
+                        IOobject::NO_READ,
+                        IOobject::NO_WRITE,
+                        false
+                    ),
+                    mState
+                )
+            );
+        }
+
+        // Local gas-coupling sinks: computeGrowth accumulates into them,
+        // so they must be residual-owned fields, never the restored DB
+        // vaporSink/latentSource (state neutrality).
+        XvRes_.reset
+        (
+            new volScalarField
+            (
+                IOobject
+                (
+                    "Xv_layer1",
+                    mesh_.time().timeName(),
+                    mesh_,
+                    IOobject::NO_READ,
+                    IOobject::NO_WRITE,
+                    false
+                ),
+                mesh_,
+                dimensionedScalar("Xv_layer1", dimless, 0.0)
+            )
+        );
+        vaporSinkLocal_.reset
+        (
+            new volScalarField
+            (
+                IOobject
+                (
+                    "vaporSink_layer1",
+                    mesh_.time().timeName(),
+                    mesh_,
+                    IOobject::NO_READ,
+                    IOobject::NO_WRITE,
+                    false
+                ),
+                mesh_,
+                dimensionedScalar(
+                    "vaporSink_layer1", vaporSink_.dimensions(), 0.0)
+            )
+        );
+        latentSourceLocal_.reset
+        (
+            new volScalarField
+            (
+                IOobject
+                (
+                    "latentSource_layer1",
+                    mesh_.time().timeName(),
+                    mesh_,
+                    IOobject::NO_READ,
+                    IOobject::NO_WRITE,
+                    false
+                ),
+                mesh_,
+                dimensionedScalar(
+                    "latentSource_layer1", latentSource_.dimensions(), 0.0)
+            )
+        );
+
+        aerosolSrc_->setMomentFieldRefs(
+            Ystar_[0], Ystar_[1], Ystar_[2],
+            Ystar_[3], Ystar_[4], Ystar_[5]);
+        aerosolSrc_->setCouplingFieldRefs(
+            vaporSinkLocal_.ref(), latentSourceLocal_.ref());
+    }
 }
 
 void DAResidualContrailFoam::clear()
@@ -203,6 +354,14 @@ void DAResidualContrailFoam::clear()
     {
         momentRes_[mi].clear();
     }
+    aerosolSrc_.clear();
+    for (label li = 0; li < 6; ++li)
+    {
+        Ystar_[li].clear();
+    }
+    XvRes_.clear();
+    vaporSinkLocal_.clear();
+    latentSourceLocal_.clear();
 }
 
 void DAResidualContrailFoam::calcResiduals(const dictionary& options)
@@ -379,6 +538,13 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
     // 7fe4752): ddt(Y) + div(phiGasVol, Y) - laplacian(Dmoment, Y)
     // == fvOptions(Y), with phiGasVol = phi/interpolate(rhoSafe) and
     // Dmoment = muEff/(rhoSafe*Sc). Must mirror momentTransportContrail.H.
+    if (momentSourceActive_)
+    {
+        // N1.2 Layer-1 (R2): assemble the growth-only sources and fill
+        // the Ystar = state - dt*S fixed-point reconstruction fields.
+        updateLayer1Sources();
+    }
+
     if (momentNames_.size() > 0)
     {
         const dimensionedScalar rhoFloorM
@@ -426,7 +592,18 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
             fvScalarMatrix& MEqn = tMEqn.ref();
             MEqn.relax(1.0);
             fvOptions_.constrain(MEqn);
-            momentRes_[mi] = MEqn & mState;
+            if (momentSourceActive_)
+            {
+                // R2: transport residual evaluated at the pre-state
+                // reconstruction (MEqn keeps mState.oldTime() = Y^{n-1};
+                // moment divs are upwind/linear, so no field values are
+                // embedded in the matrix coefficients).
+                momentRes_[mi] = MEqn & Ystar_[mi % 6][mi / 6];
+            }
+            else
+            {
+                momentRes_[mi] = MEqn & mState;
+            }
 
             if (!daOption_.getOption<wordList>("normalizeResiduals").found(
                     mStateName + "Res"))
@@ -576,6 +753,9 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
         }
 
         const volScalarField alphaEffDump(turbulence_.alphaEff());
+        const volScalarField nutDump(turbulence_.nut());
+        const volScalarField alphatDump(turbulence_.alphat());
+        const volScalarField muDump(thermo_.mu());
         const volVectorField gradPDump(fvc::grad(p_));
         const volScalarField ddtRhoKDump(fvc::ddt(rho_, K_));
         const volScalarField divPhiKDump(fvc::div(phi_, K_));
@@ -609,6 +789,9 @@ void DAResidualContrailFoam::calcResiduals(const dictionary& options)
                 << " gradP " << gradPDump[cellI].x() << " "
                 << gradPDump[cellI].y() << " " << gradPDump[cellI].z()
                 << " alphaEff " << alphaEffDump[cellI]
+                << " nut " << nutDump[cellI]
+                << " alphat " << alphatDump[cellI]
+                << " mu " << muDump[cellI]
                 << " ddtRhoK " << ddtRhoKDump[cellI]
                 << " divPhiK " << divPhiKDump[cellI]
                 << " HDiag " << HDiagDump[cellI]
@@ -890,6 +1073,94 @@ void DAResidualContrailFoam::restoreDerivedOldTimeFields()
     putBackOldTimeSnapshot(Y_[inertIndex_], inertOldSnap_);
 
     reconstructActive_ = false;
+}
+
+void DAResidualContrailFoam::computeXvField()
+{
+    /*
+    Description:
+        Vapour mole fraction Xv from the current species states, mirroring
+        CASSANDRA computeSaturationRatios.H (arithmetic and clamps) but
+        without the saturation ratios: the growth kernels only need Xv.
+    */
+    const scalar Wv = composition_.W(iH2O_);
+    volScalarField& Xv = XvRes_.ref();
+
+    forAll(Xv, cellI)
+    {
+        scalar denom = 0.0;
+        forAll(Y_, k)
+        {
+            denom += Y_[k][cellI]/composition_.W(k);
+        }
+
+        scalar XvCell = 0.0;
+        if (denom > SMALL)
+        {
+            XvCell = (Y_[iH2O_][cellI]/Wv)/denom;
+            XvCell = max(min(XvCell, scalar(1.0)), scalar(0.0));
+        }
+        Xv[cellI] = XvCell;
+    }
+}
+
+void DAResidualContrailFoam::updateLayer1Sources()
+{
+    /*
+    Description:
+        N1.2 Layer-1 source block, R2 convention: reconstruct the
+        pre-source state Ystar = state - dt*S(Ystar) by fixed point, then
+        the moment residual evaluates the transport operator at Ystar.
+        The growth-only aerosol instance (freezing off, activation never
+        called, local coupling dummies) writes S through its own fields;
+        the DB moment states are read only.
+
+        The iteration count is a compile-time constant (8): the double
+        and AD builds then take structurally identical paths, so G-N1e
+        cannot see a data-dependent branch divergence. With dt = 1e-5 s
+        and growth timescales tau_g ~ ms, the contraction is
+        dt/tau_g ~ 0.01, so 0.01^8 = 1e-16 truncation.
+    */
+    const scalar dt = mesh_.time().deltaTValue();
+
+    computeXvField();
+
+    // Seed the reconstruction from the current states and cache the
+    // state pointers for the iteration updates.
+    const label nMom = momentNames_.size();
+    List<const volScalarField*> stPtrs(nMom);
+    forAll(momentNames_, mi)
+    {
+        stPtrs[mi] = &mesh_.thisDb().lookupObject<volScalarField>(
+            momentNames_[mi]);
+        Ystar_[mi % 6][mi / 6] = *stPtrs[mi];
+    }
+
+    const PtrList<volScalarField>* Slist[6] = {
+        &aerosolSrc_->S_M0_a(), &aerosolSrc_->S_M1_a(),
+        &aerosolSrc_->S_M0_l(), &aerosolSrc_->S_M1_l(),
+        &aerosolSrc_->S_M0_i(), &aerosolSrc_->S_M1_i()
+    };
+
+    for (label iter = 0; iter < 8; ++iter)
+    {
+        aerosolSrc_->resetSources();
+        aerosolSrc_->computeGrowth(T_, p_, XvRes_.ref(), dt);
+
+        for (label li = 0; li < 6; ++li)
+        {
+            for (label j = 0; j < Ystar_[li].size(); ++j)
+            {
+                volScalarField& ys = Ystar_[li][j];
+                const volScalarField& st = *stPtrs[j * 6 + li];
+                const volScalarField& Sj = (*Slist[li])[j];
+                forAll(ys, cellI)
+                {
+                    ys[cellI] = st[cellI] - dt*Sj[cellI];
+                }
+            }
+        }
+    }
 }
 
 } // End namespace Foam

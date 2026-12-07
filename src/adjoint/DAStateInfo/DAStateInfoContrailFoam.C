@@ -46,25 +46,45 @@ DAStateInfoContrailFoam::DAStateInfoContrailFoam(
     const word momentPhase[3] = {"a", "l", "i"};
     for (label j = 0; j < nMomentModes; ++j)
     {
+        // G-N1f: the N1.2 Layer-1 growth sources couple moment residuals
+        // cross-moment within a mode (the deactivation branches write
+        // S_M0a/S_M1a from M0l and M0i transfers), so each moment residual
+        // must declare all six moment states of its mode, not only itself.
+        // With the self-only declaration, validateColoring accepts a
+        // coloring in which cross-coupled columns share a color, and the
+        // calcdRdWT extraction then mixes their rows (G-N1f: M0a rows
+        // 735x off vs directional FD, M1a rows exact).
+        wordList modeMoments;
         for (label ph = 0; ph < 3; ++ph)
         {
             for (label q = 0; q < 2; ++q)
             {
-                const word mState =
+                modeMoments.append(
                     "Y_M" + Foam::name(q) + "_" + momentPhase[ph]
-                  + "_mode" + Foam::name(j);
-                stateInfo_["volScalarStates"].append(mState);
-
-                const word mRes = mState + "Res";
-                stateResConInfo_.set(
-                    mRes,
-                    {
-                        {"U", "p", "T", "O2", "CO2", "H2O", "nut", "phi", mState},
-                        {"U", "p", "T", "O2", "CO2", "H2O", "nut", mState},
-                        {"U", "p", "T", "O2", "CO2", "H2O", mState}
-                    });
-                daModel.correctStateResidualModelCon(stateResConInfo_[mRes]);
+                  + "_mode" + Foam::name(j));
             }
+        }
+
+        wordList lv0{"U", "p", "T", "O2", "CO2", "H2O", "nut", "phi"};
+        forAll(modeMoments, mj)
+        {
+            lv0.append(modeMoments[mj]);
+        }
+
+        forAll(modeMoments, mi)
+        {
+            const word& mState = modeMoments[mi];
+            stateInfo_["volScalarStates"].append(mState);
+
+            const word mRes = mState + "Res";
+            stateResConInfo_.set(
+                mRes,
+                {
+                    lv0,
+                    {"U", "p", "T", "O2", "CO2", "H2O", "nut", mState},
+                    {"U", "p", "T", "O2", "CO2", "H2O", mState}
+                });
+            daModel.correctStateResidualModelCon(stateResConInfo_[mRes]);
         }
     }
 
@@ -156,6 +176,27 @@ DAStateInfoContrailFoam::DAStateInfoContrailFoam(
     daModel.correctStateResidualModelCon(stateResConInfo_["H2ORes"]);
 
     daModel.addModelResidualCon(stateResConInfo_);
+
+    // G-N1f: DADynamicKEqn::addModelResidualCon declares kRes against
+    // {U, T, p, k, phi} only, but the k equation reads nuEff/rho through
+    // the species-dependent mixture density rho = rho(p, T, Y), so kRes
+    // couples to the species fields. FD ground truth on the G-N1f probe
+    // case: J[kRes, {O2,CO2,H2O}] ~ 1.3e4 / 3.9e4 / 5.9e4 while the
+    // assembled dRdWT had exact zeros there (the coloring mixed the
+    // species columns into k-residual rows). Append the species at levels
+    // 0-2 (cell-local and face-flux density couplings), mirroring the
+    // gas-phase residual declarations above.
+    if (stateResConInfo_.found("kRes"))
+    {
+        const wordList kSpecies{"O2", "CO2", "H2O"};
+        for (label lv = 0; lv < 3 && lv < stateResConInfo_["kRes"].size(); lv++)
+        {
+            forAll(kSpecies, si)
+            {
+                stateResConInfo_["kRes"][lv].append(kSpecies[si]);
+            }
+        }
+    }
 }
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 

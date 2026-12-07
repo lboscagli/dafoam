@@ -154,7 +154,7 @@ label DAContrailFoam::solvePrimal()
         this->updateInputFieldUnsteady();
 
         // explicit continuity update before the PIMPLE loop
-        #include "rhoEqnContrail.H"
+        // #include "rhoEqnContrail.H"
 
         // --- Pressure-velocity PIMPLE corrector loop
         while (pimple.loop())
